@@ -80,8 +80,10 @@ export fn httpFailure(e: *HttpError) -> S3Error {
         case HttpError.Closed { return S3Error.Unreachable(NetError.Io) }
         case HttpError.BodyTooLarge { return S3Error.TooLarge }
         case HttpError.Unwritable(why) { return S3Error.Invalid(why.clone()) }
+        // The last three are of HTTP/2 and of decoding, neither of which is used here.
         case HttpError.Malformed, HttpError.TargetTooLong, HttpError.HeadTooLarge, HttpError.UnsupportedCoding,
-            HttpError.UnsupportedVersion, HttpError.Unusable, HttpError.Url {
+            HttpError.UnsupportedVersion, HttpError.Unusable, HttpError.Url, HttpError.Protocol, HttpError.BadContent,
+            HttpError.DecodedTooLarge {
             return S3Error.Protocol
         }
     }
@@ -93,7 +95,8 @@ fn isPassing(e: *HttpError) -> bool {
         case HttpError.Io(code) { return code != ERR_CANCELLED }
         case HttpError.Closed { return true }
         case HttpError.BodyTooLarge, HttpError.Unwritable, HttpError.Malformed, HttpError.TargetTooLong, HttpError.HeadTooLarge,
-            HttpError.UnsupportedCoding, HttpError.UnsupportedVersion, HttpError.Unusable, HttpError.Url {
+            HttpError.UnsupportedCoding, HttpError.UnsupportedVersion, HttpError.Unusable, HttpError.Url, HttpError.Protocol,
+            HttpError.BadContent, HttpError.DecodedTooLarge {
             return false
         }
     }

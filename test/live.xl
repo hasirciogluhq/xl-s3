@@ -173,6 +173,9 @@ fn curl(method: str, url: *String, body: str) -> String {
     local c = Command(String("curl"))
     for a in ["-s", "-f", "--noproxy", "*", "-X", method] { c.arg(String(*a)) }
     if body.len > 0 {
+        // Without it curl calls the body a form, which some services then take apart.
+        c.arg(String("-H"))
+        c.arg(String("Content-Type: application/octet-stream"))
         c.arg(String("--data-binary"))
         c.arg(String(body))
     }

@@ -1,5 +1,5 @@
 // Connections that are kept, broken or cut off, and the bodies that are read and written piece by piece.
-from "std" import String, Vec, Result, format, Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectEqStr
+from "std" import String, Vec, Result, format, Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectFalse, expectEqStr
 from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext, Task
 from "../src/index" import Bucket, S3Config, S3Error, ObjectReader, describe, openWriter
 from "fake" import Server, play, playWith, text, settings, testKeys
@@ -147,6 +147,21 @@ fn readsInPieces(t: *T) {
     })
 }
 
+/// An object that is stored with `Content-Encoding` comes as it is stored: its checksum and ranges are of those bytes. No coding
+/// is asked for and none is undone.
+fn keepsACodedObjectAsItIs(t: *T) {
+    play(t, |s: *Server| {
+        // The checksum is of the bytes as they are stored, here "123456789".
+        for i in 0..2 { s.addWith(200, "Content-Encoding: gzip\r\nx-amz-checksum-crc32: y/Q5Jg==", "123456789") }
+        s.addWith(206, "Content-Encoding: gzip", "345")
+    }, 3, |b: *Bucket, s: *Server| {
+        expectEqStr(t, text(b.get(&String("k"))).asStr(), "123456789")
+        expectEqStr(t, drain(b.read(&String("k")), 4).asStr(), "123456789")
+        expectEqStr(t, text(b.getRange(&String("k"), 2, 3)).asStr(), "345")
+        for head in s.heads { expectFalse(t, head.toLowerAscii().contains("accept-encoding")) }
+    })
+}
+
 /// A reader that is dropped before the end closes its connection: the rest of the body must not be taken for the next answer.
 fn closesAnUnreadBody(t: *T) {
     play(t, |s: *Server| {
@@ -213,6 +228,7 @@ fn writesInPieces(t: *T) {
     test(&s, "fails when nothing listens", refusesAServerThatIsNotThere)
     test(&s, "reads a body in pieces", readsInPieces)
     test(&s, "closes a body that was not read", closesAnUnreadBody)
+    test(&s, "gives a coded object as it is stored", keepsACodedObjectAsItIs)
     test(&s, "writes a body in pieces", writesInPieces)
     return suiteRun(&s)
 }

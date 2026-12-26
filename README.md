@@ -99,6 +99,8 @@ For R2 use `https://<account>.r2.cloudflarestorage.com` as the endpoint and `aut
 - **Signing.** Signature Version 4 in the `Authorization` header. Bodies are signed with their SHA-256; `aws-chunked` streaming
   signatures are not used, as every body and part is in memory when it is sent. Presigned URLs carry `UNSIGNED-PAYLOAD`.
 - **Checksums.** `get` and `read` check the checksum that the service holds for a whole object.
+- **Content encoding.** An object stored with `Content-Encoding: gzip` comes as it is stored. No `Accept-Encoding` is sent and
+  nothing is decoded, as checksums and ranges are of the stored bytes.
 - **Reading piece by piece.** `totalMs` holds until the answer starts; after that each wait has `readMs`.
 - **Keys** that are empty or have a `.` or `..` segment are refused.
 - **Conditions depend on the service.** Before you rely on `putIfAbsent`, run `test/live.xl` against yours. SeaweedFS 3.97 lets several

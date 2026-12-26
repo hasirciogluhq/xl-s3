@@ -1,0 +1,82 @@
+// The connections to one endpoint: an HTTP connection on its stream, and a bounded set of those that wait for the next request.
+// It decides which one is used again and knows nothing of requests.
+from "std" import String, Vec, Result
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext, nowMs
+from "github.com/hasirciogluhq/xl-http" import ClientConnection
+from "stream" import NetStream, NetError, openStream
+
+/// A connection. `http` borrows `net`, so a connection stays at its address: it is made with `new` and passed as a pointer.
+export class Conn {
+    net: *NetStream
+    http: ClientConnection
+    since: i64              // when it was last given back
+
+    fn init(self, net: *NetStream) {
+        self.net = net
+        self.http = ClientConnection(net)
+        self.since = 0
+    }
+
+    fn drop(self) {
+        if self.net != nil { delete self.net }
+    }
+}
+
+/// Connects to the endpoint. The caller owns the connection: it gives it to a `Pool` or deletes it.
+export fn dial(ctx: *FiberContext, host: *String, port: u16, tls: bool, ms: i64) -> Result<*Conn, NetError> {
+    local net = openStream(ctx, host, port, tls, ms)
+    if net.isErr() { return Result.Err(net.unwrapErr()) }
+    return Result.Ok(new Conn(net.unwrap()))
+}
+
+/// The idle connections of one endpoint. Used by the fibers of one context: nothing here suspends.
+export class Pool {
+    idle: Vec<*Conn>        // the longest unused first
+    maxIdle: usize          // connections kept
+    idleMs: i64             // how long one is kept without a request
+
+    fn init(self, maxIdle: usize, idleMs: i64) {
+        self.idle = Vec<*Conn>()
+        self.maxIdle = maxIdle
+        self.idleMs = idleMs
+    }
+
+    fn drop(self) { self.clear() }
+
+    /// Closes all idle connections.
+    fn clear(self) {
+        for c in self.idle { delete *c }
+        self.idle.clear()
+    }
+
+    fn size(self) -> usize { return self.idle.length() }
+
+    /// The most recently used connection that is still open, which the caller now owns; nil when there is none.
+    fn take(self) -> *Conn {
+        self.prune()
+        while self.idle.length() > 0 {
+            local c = self.idle.pop()
+            if c.net.isQuiet() { return c }
+            delete c
+        }
+        return nil
+    }
+
+    /// Takes a connection back: kept when another request may follow on it, else closed.
+    fn give(self, c: *Conn) {
+        if !c.http.isReusable() {
+            delete c
+            return
+        }
+        c.since = nowMs()
+        c.net.deadline = 0
+        self.idle.push(c)
+        self.prune()
+        if self.idle.length() > self.maxIdle { delete self.idle.remove(0) }
+    }
+
+    fn prune(self) {
+        local limit = nowMs() - self.idleMs
+        while self.idle.length() > 0 && (*self.idle.get(0)).since < limit { delete self.idle.remove(0) }
+    }
+}

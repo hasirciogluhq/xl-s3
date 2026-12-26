@@ -1,0 +1,271 @@
+// One S3 request from start to end: it is signed, sent on a connection of the pool, and sent again when that is safe. It knows
+// nothing of what the operation means.
+from "std" import String, Vec, Result, Xoshiro256, format
+from "std/sys" import sysClockSeconds
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext, nowMs
+from "github.com/hasirciogluhq/xl-fiber/fiber" import ERR_CANCELLED
+from "github.com/hasirciogluhq/xl-http" import Headers, Method, Request, Response, HttpError
+from "auth/sigv4" import Credentials, Param, sign, canonicalQuery, hashHex
+from "address" import Address
+from "config" import S3Config
+from "error" import S3Error
+from "retry" import Verdict, judge, backoff, retryAfterMs
+from "transport/stream" import NetError, streamError
+from "transport/pool" import Conn, Pool, dial
+from "xml" import errorCode
+
+define ERROR_LIMIT = 1048576        // of a body that reports an error
+define BODY_PIECE = 65536           // bytes of a body asked for at once
+
+/// What one request says, before it is signed.
+export class Call {
+    method: str             // a literal: GET, HEAD, PUT, POST or DELETE
+    key: String             // "" for the bucket itself
+    params: Vec<Param>
+    headers: Headers        // beside those of the signature
+    body: *String           // lent; nil for none
+    into: *String           // lent; takes the body of a 2xx answer in place of `Answer.body`, so that it need not be copied out
+    once: bool              // the server may not get it a second time
+    errorInOk: bool         // a 200 can hold an error
+    stream: bool            // the body of a 2xx answer is left on the connection for the caller
+    limit: usize            // of a 2xx body that is read here
+
+    fn init(self, method: str, key: String) {
+        self.method = method
+        self.key = key
+        self.params = Vec<Param>()
+        self.headers = Headers()
+        self.body = nil
+        self.into = nil
+        self.once = false
+        self.errorInOk = false
+        self.stream = false
+        self.limit = 16777216           // 1000 keys of a listing, each of 1 KiB and escaped
+    }
+}
+
+/// The answer to a call, and whether an earlier attempt may have been carried out without saying so.
+export class Answer {
+    status: u16
+    headers: Headers
+    body: String
+    conn: *Conn             // set when the body is still on it
+    unclear: bool
+
+    fn init(self, status: u16, headers: Headers) {
+        self.status = status
+        self.headers = headers
+        self.body = String()
+        self.conn = nil
+        self.unclear = false
+    }
+
+    fn drop(self) {
+        if self.conn != nil { delete self.conn }
+    }
+
+    fn ok(self) -> bool { return self.status >= 200 && self.status < 300 }
+}
+
+/// What an attempt that brought no answer says about another one.
+struct Lost {
+    sent: bool              // the server may have got the request
+    passing: bool           // a moment later it may work
+}
+
+/// The failure that a stream of bytes or a message of HTTP stands for.
+export fn httpFailure(e: *HttpError) -> S3Error {
+    switch *e {
+        case HttpError.Io(code) { return S3Error.Unreachable(streamError(code)) }
+        case HttpError.Closed { return S3Error.Unreachable(NetError.Io) }
+        case HttpError.BodyTooLarge { return S3Error.TooLarge }
+        case HttpError.Unwritable(why) { return S3Error.Invalid(why.clone()) }
+        case HttpError.Malformed, HttpError.TargetTooLong, HttpError.HeadTooLarge, HttpError.UnsupportedCoding,
+            HttpError.UnsupportedVersion, HttpError.Unusable, HttpError.Url {
+            return S3Error.Protocol
+        }
+    }
+}
+
+/// A connection that ended or stalled may work the next time; a message that is wrong will be wrong again.
+fn isPassing(e: *HttpError) -> bool {
+    switch *e {
+        case HttpError.Io(code) { return code != ERR_CANCELLED }
+        case HttpError.Closed { return true }
+        case HttpError.BodyTooLarge, HttpError.Unwritable, HttpError.Malformed, HttpError.TargetTooLong, HttpError.HeadTooLarge,
+            HttpError.UnsupportedCoding, HttpError.UnsupportedVersion, HttpError.Unusable, HttpError.Url {
+            return false
+        }
+    }
+}
+
+/// A request that was on its way when `e` stopped it.
+fn lost(e: HttpError, error: *S3Error) -> Lost {
+    *error = httpFailure(&e)
+    return Lost { sent: true, passing: isPassing(&e) }
+}
+
+export class Sender {
+    ctx: *FiberContext
+    address: Address
+    keys: Credentials
+    config: S3Config
+    pool: *Pool             // on the heap: a body that is being read gives its connection back to it
+    random: Xoshiro256
+    now: fn() -> i64        // seconds since 1970
+
+    fn init(self, ctx: *FiberContext, address: Address, keys: Credentials, config: S3Config) {
+        self.ctx = ctx
+        self.address = address
+        self.keys = keys
+        self.pool = new Pool(config.maxIdle, config.idleMs)
+        self.config = config
+        self.random = Xoshiro256()
+        self.now = sysClockSeconds
+    }
+
+    fn drop(self) {
+        if self.pool != nil { delete self.pool }
+    }
+
+    /// Sends `call` until it has an answer that a new attempt would not change. An answer with an error status is returned as one.
+    fn send(self, call: *Call) -> Result<Answer, S3Error> {
+        local deadline: i64 = self.config.totalMs > 0 ? nowMs() + self.config.totalMs : 0
+        // Without the hash only TLS keeps the body from being changed on the way.
+        local unsigned = self.config.unsignedPayload && self.address.https
+        local payload = unsigned ? String("UNSIGNED-PAYLOAD") : hashHex(call.body == nil ? "" : call.body.asStr())
+        local unclear = false
+        local n = 1
+        while true {
+            local last = n >= self.config.attempts
+            local wait = backoff(n, self.config.delayMs, self.config.maxDelayMs, &self.random)
+            local error: S3Error = S3Error.Protocol
+            local result = self.attempt(call, &payload, deadline, &error)
+            if result.isErr() {
+                local failure = result.unwrapErr()
+                if failure.sent { unclear = true }
+                local again = failure.passing && !(call.once && failure.sent)
+                if last || !again || deadline != 0 && nowMs() + wait >= deadline { return Result.Err(error) }
+            } else {
+                local answer = result.unwrap()
+                local code = !answer.ok() || call.errorInOk && answer.body.contains("<Error>") ? errorCode(&answer.body) : String()
+                local verdict = judge(answer.status, &code)
+                local asked = retryAfterMs(&answer.headers, self.now(), self.config.maxRetryAfterMs)
+                if asked > wait { wait = asked }
+                local again = verdict != Verdict.Final && !(call.once && verdict == Verdict.Unsure)
+                if last || !again || deadline != 0 && nowMs() + wait >= deadline {
+                    answer.unclear = unclear
+                    return Result.Ok(answer)
+                }
+                if answer.status >= 500 || verdict == Verdict.Unsure { unclear = true }
+            }
+            if !self.ctx.sleepFor(wait) {
+                return Result.Err(S3Error.Unreachable(self.ctx.cancelled() ? NetError.Cancelled : NetError.TimedOut))
+            }
+            n++
+        }
+    }
+
+    /// One try. Without an answer `error` says why.
+    fn attempt(self, call: *Call, payload: *String, deadline: i64, error: *S3Error) -> Result<Answer, Lost> {
+        // A pooled connection can end in the moment it is used, so what may not be sent twice gets a new one.
+        local conn: *Conn = nil
+        if !call.once { conn = self.pool.take() }
+        if conn == nil {
+            local ms = self.config.connectMs
+            if deadline != 0 && (ms == 0 || deadline - nowMs() < ms) { ms = deadline - nowMs() > 0 ? deadline - nowMs() : 1 }
+            local dialed = dial(self.ctx, &self.address.host, self.address.port, self.address.https, ms)
+            if dialed.isErr() {
+                local e = dialed.unwrapErr()
+                local passing = e == NetError.Dns || e == NetError.Connect || e == NetError.TimedOut || e == NetError.Io
+                *error = S3Error.Unreachable(e)
+                return Result.Err(Lost { sent: false, passing: passing })
+            }
+            conn = dialed.unwrap()
+        }
+        conn.net.idleMs = self.config.readMs
+        conn.net.deadline = deadline
+
+        local path = self.address.path(&call.key)
+        local query = canonicalQuery(&call.params)
+        local target = path.clone()
+        if query.length() > 0 { target.append(&format("?{}", &query)) }
+        local request = Request(methodOf(call.method), &target)
+        request.authority = self.address.authority.clone()
+        for h in call.headers.items { request.headers.add(&h.name, &h.value) }
+        request.headers.set("x-amz-content-sha256", payload)
+        // Signed for each attempt: a signature is only good for some minutes.
+        sign(&request.headers, call.method, &self.address.authority, &path, &query, payload, &self.keys, &self.config.region,
+             "s3", self.now())
+        request.headers.add("User-Agent", "xl-s3")
+
+        local got = conn.http.send(&request, call.body == nil ? "" : call.body.asStr())
+        if got.isErr() {
+            delete conn
+            return Result.Err(lost(got.unwrapErr(), error))
+        }
+        local response = got.unwrap()
+        local head = call.method == "HEAD"
+        // Without a length the end of a connection ends the body, and over TCP nothing tells that end from a cut.
+        local framed = head || response.status == 204 || response.status == 304
+            || response.headers.has("Content-Length") || response.headers.has("Transfer-Encoding")
+        if !framed && !self.address.https {
+            delete conn
+            *error = S3Error.Protocol
+            return Result.Err(Lost { sent: true, passing: false })
+        }
+        local answer = Answer(response.status, response.headers.clone())
+        if call.stream && answer.ok() {
+            conn.net.deadline = 0
+            answer.conn = conn
+            return Result.Ok(answer)
+        }
+        local limit: usize = answer.ok() ? call.limit : ERROR_LIMIT
+        local out: *String = &answer.body
+        if call.into != nil && answer.ok() {
+            out = call.into
+            out.clear()
+        }
+        local read = readBody(conn, out, head ? 0 as u64 : contentLength(&answer.headers), limit)
+        if read.isErr() {
+            delete conn
+            return Result.Err(lost(read.unwrapErr(), error))
+        }
+        self.pool.give(conn)
+        return Result.Ok(answer)
+    }
+}
+
+/// The body into `out`, at most `limit` bytes. Room for an announced length is made once, so that it is not copied as it grows.
+fn readBody(conn: *Conn, out: *String, announced: u64, limit: usize) -> Result<bool, HttpError> {
+    if announced > limit as u64 { return Result.Err(HttpError.BodyTooLarge) }
+    if announced > 0 { out.reserve(announced as usize) }
+    while true {
+        local n = conn.http.read(out, BODY_PIECE)?
+        if n == 0 { return Result.Ok(true) }
+        if out.length() > limit { return Result.Err(HttpError.BodyTooLarge) }
+    }
+}
+
+/// The value of `Content-Length`, 0 when there is none that is a number. xl-http refuses a head with a wrong one.
+export fn contentLength(headers: *Headers) -> u64 {
+    local field = headers.get("Content-Length")
+    if field.isNone() { return 0 }
+    local value: u64 = 0
+    for b in field.unwrap().asStr() {
+        if b < b'0' || b > b'9' || value > 1844674407370955160 { return 0 }
+        value = value * 10 + (b - b'0') as u64
+    }
+    return value
+}
+
+/// The methods that S3 operations use; `name` is one of them.
+export fn methodOf(name: str) -> Method {
+    switch name {
+        case "GET" { return Method.Get }
+        case "HEAD" { return Method.Head }
+        case "PUT" { return Method.Put }
+        case "POST" { return Method.Post }
+        default { return Method.Delete }
+    }
+}

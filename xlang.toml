@@ -1,8 +1,9 @@
 [package]
 name = "xl-s3"
-description = "An S3 client for xl-fiber with ranged reads, conditional writes, retries and multipart uploads"
+description = "An S3 client for xl-fiber with streaming, conditional writes, retries, multipart uploads and presigned URLs"
 root = "src"
 
 [dependencies]
-"github.com/hasirciogluhq/xl-fetch" = "v0.1.0"
-"github.com/hasirciogluhq/xl-fiber" = "v0.3.0"
+"github.com/hasirciogluhq/xl-fiber" = "v0.5.0"
+"github.com/hasirciogluhq/xl-http" = "v0.1.0"
+"github.com/hasirciogluhq/xl-xls" = "v0.4.0"

@@ -1,0 +1,31 @@
+// What a caller settles before a bucket is opened, with the defaults.
+from "std" import String
+
+export struct S3Config {
+    endpoint: String        // such as `https://s3.eu-central-1.amazonaws.com`
+    region: String
+    bucket: String
+    pathStyle: bool         // the bucket behind the host, as MinIO and other local services want it
+    attempts: i32           // for one request, the first one included
+    delayMs: i64            // the most to wait after the first attempt; it doubles with each one
+    maxDelayMs: i64         // the most the doubling reaches
+    maxRetryAfterMs: i64    // the most that a `Retry-After` of the server is followed
+    connectMs: i64          // for a connection with its handshake; 0 is no limit
+    readMs: i64             // for each wait for the server, while reading or writing; 0 is no limit
+    totalMs: i64            // for one request with its attempts and waits, up to the last byte of a buffered answer; 0 is no limit
+    maxObject: usize        // the largest object that `get` and `getRange` give back as a whole
+    partSize: usize         // of the parts an `ObjectWriter` sends; at least 5 MiB for S3
+    maxIdle: usize          // connections kept open between two requests
+    idleMs: i64             // how long a connection is kept without a request
+    unsignedPayload: bool   // over https, do not hash bodies: faster uploads, and TLS alone keeps them whole
+}
+
+/// The defaults: path style off, 5 attempts from 100 ms to 5 s, 10 s to connect, 30 s for each wait, 5 minutes for a request,
+/// objects up to 256 MiB, parts of 8 MiB, 16 idle connections for 15 s.
+export fn s3Config(endpoint: String, region: String, bucket: String) -> S3Config {
+    return S3Config {
+        endpoint: endpoint, region: region, bucket: bucket, pathStyle: false, attempts: 5, delayMs: 100, maxDelayMs: 5000,
+        maxRetryAfterMs: 60000, connectMs: 10000, readMs: 30000, totalMs: 300000, maxObject: 268435456, partSize: 8388608,
+        maxIdle: 16, idleMs: 15000, unsignedPayload: false
+    }
+}

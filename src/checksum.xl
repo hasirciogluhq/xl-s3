@@ -1,0 +1,145 @@
+// The checksum that the service holds for a whole object (`x-amz-checksum-*`), computed over the bytes as they arrive
+// (https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity.html).
+from "std" import String, assert
+from "std/checksum/crc" import crc32Update, crc32cUpdate
+from "std/crypto/hash/sha1" import Sha1, sha1Init, sha1Update, sha1Final
+from "std/crypto/hash/sha256" import Sha256, sha256Init, sha256Update, sha256Final
+from "std/encoding/base64" import base64Encode
+from "std/str/str" import fromParts
+from "github.com/hasirciogluhq/xl-http" import Headers
+
+enum Algorithm: u8 { None, Crc32, Crc32c, Crc64Nvme, Sha1, Sha256 }
+
+/// CRC-64/NVME (polynomial 0xad93d23594c93659, reflected), which S3 computes for objects that are sent without a checksum.
+fn nvmeTable() -> [u64; 256] {
+    local t: [u64; 256] = [0; 256]
+    for i in 0..256 {
+        local c: u64 = i as u64
+        for bit in 0..8 { c = c & 1 != 0 ? (c >> 1) ^ 0x9a6c9329ac4bc9b5 : c >> 1 }
+        t[i] = c
+    }
+    return t
+}
+
+global crc64Table: [u64; 256] = nvmeTable()
+
+export class Checksum {
+    algorithm: Algorithm
+    expected: String        // base64, as the header has it
+    crc32: u32
+    crc64: u64              // the running register, not yet inverted at the end
+    sha1: Sha1
+    sha256: Sha256
+
+    fn init(self) {
+        self.algorithm = Algorithm.None
+        self.expected = String()
+        self.crc32 = 0
+        self.crc64 = ~(0 as u64)
+        self.sha1 = Sha1 { }
+        self.sha256 = Sha256 { }
+    }
+
+    /// Takes the checksum of the answer. One over the parts of an upload (`...-3`) is not one of the content and is left out.
+    fn expect(self, headers: *Headers) {
+        if headers.hasToken("x-amz-checksum-type", "COMPOSITE") { return }
+        if self.take(headers, "x-amz-checksum-crc64nvme", Algorithm.Crc64Nvme) { return }
+        if self.take(headers, "x-amz-checksum-crc32c", Algorithm.Crc32c) { return }
+        if self.take(headers, "x-amz-checksum-crc32", Algorithm.Crc32) { return }
+        if self.take(headers, "x-amz-checksum-sha256", Algorithm.Sha256) {
+            sha256Init(&self.sha256)
+            return
+        }
+        if self.take(headers, "x-amz-checksum-sha1", Algorithm.Sha1) { sha1Init(&self.sha1) }
+    }
+
+    fn take(self, headers: *Headers, name: str, algorithm: Algorithm) -> bool {
+        local field = headers.get(name)
+        if field.isNone() { return false }
+        local value = field.unwrap()
+        if value.contains("-") { return false }
+        self.expected = value
+        self.algorithm = algorithm
+        return true
+    }
+
+    fn update(self, data: str) {
+        switch self.algorithm {
+            case Algorithm.None { }
+            case Algorithm.Crc32 { self.crc32 = crc32Update(self.crc32, data.ptr, data.len) }
+            case Algorithm.Crc32c { self.crc32 = crc32cUpdate(self.crc32, data.ptr, data.len) }
+            case Algorithm.Crc64Nvme {
+                local c = self.crc64
+                for b in data { c = (c >> 8) ^ crc64Table[((c ^ b as u64) & 255) as usize] }
+                self.crc64 = c
+            }
+            case Algorithm.Sha1 { sha1Update(&self.sha1, data.ptr, data.len) }
+            case Algorithm.Sha256 { sha256Update(&self.sha256, data.ptr, data.len) }
+        }
+    }
+
+    /// Whether the bytes of `update` have the expected checksum; true when the answer had none.
+    fn matches(self) -> bool {
+        local digest: [u8; 32] = [0; 32]
+        local n: usize = 0
+        switch self.algorithm {
+            case Algorithm.None { return true }
+            case Algorithm.Crc32, Algorithm.Crc32c {
+                for i in 0..4 { digest[i] = (self.crc32 >> (24 - 8 * i as u32)) as u8 }
+                n = 4
+            }
+            case Algorithm.Crc64Nvme {
+                local c = ~self.crc64
+                for i in 0..8 { digest[i] = (c >> (56 - 8 * i as u64)) as u8 }
+                n = 8
+            }
+            case Algorithm.Sha1 {
+                sha1Final(&self.sha1, &digest[0])
+                n = 20
+            }
+            case Algorithm.Sha256 {
+                sha256Final(&self.sha256, &digest[0])
+                n = 32
+            }
+        }
+        local text: [u8; 48] = [0; 48]
+        local length = base64Encode(&digest[0], n, &text[0])
+        return self.expected.equals(fromParts(&text[0], length))
+    }
+}
+
+/// Whether "123456789", given in two pieces, has the checksum `value` of the header `name`.
+fn checks(name: str, value: str) -> bool {
+    local headers = Headers()
+    headers.add(name, value)
+    local sum = Checksum()
+    sum.expect(&headers)
+    sum.update("1234")
+    sum.update("56789")
+    return sum.matches()
+}
+
+@test fn theChecksumsOfTheCheckString() {
+    assert!(checks("x-amz-checksum-crc32", "y/Q5Jg=="))
+    assert!(checks("x-amz-checksum-crc32c", "4waSgw=="))
+    assert!(checks("x-amz-checksum-crc64nvme", "rosUhgp5mIg="))
+    assert!(checks("x-amz-checksum-sha1", "98O8HYCOBHMq32eZZczDTKeuNEE="))
+    assert!(checks("x-amz-checksum-sha256", "FeKw08M4keuw8e9gnsQZQgwg4yDOlMZfvIwzEkSOsiU="))
+}
+
+@test fn aWrongChecksumDoesNotMatch() {
+    for name in ["x-amz-checksum-crc32", "x-amz-checksum-crc32c", "x-amz-checksum-crc64nvme", "x-amz-checksum-sha1",
+                 "x-amz-checksum-sha256"] {
+        assert!(!checks(*name, "AAAAAA=="))
+    }
+}
+
+@test fn aChecksumOfPartsIsNotOfTheContent() {
+    assert!(checks("x-amz-checksum-crc32", "AAAAAA==-2"))
+    local headers = Headers()
+    headers.add("x-amz-checksum-type", "COMPOSITE")
+    headers.add("x-amz-checksum-crc32", "AAAAAA==")
+    local sum = Checksum()
+    sum.expect(&headers)
+    assert!(sum.matches())
+}

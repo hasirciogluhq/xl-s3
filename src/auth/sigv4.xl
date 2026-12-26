@@ -1,0 +1,310 @@
+// AWS Signature Version 4 (https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_sigv.html): the canonical request, the string to
+// sign and the signature, carried in the Authorization header or in the query (a presigned URL). It knows nothing of S3 or of
+// sockets. The tests use the examples of the S3 documentation and of the AWS test suite
+// (https://github.com/awslabs/aws-c-auth/tree/main/tests/aws-signing-test-suite/v4).
+from "std" import String, Vec, format, assert
+from "std/auth/oauth" import pctEncode
+from "std/crypto/hash/digest" import DIGEST_SHA256
+from "std/crypto/hash/mac" import hmac
+from "std/crypto/hash/sha256" import sha256
+from "std/encoding/hex" import hexEncode
+from "std/str/str" import fromParts
+from "std/time/date" import fromUnixSeconds
+from "github.com/hasirciogluhq/xl-http" import Headers
+
+/// The keys of an account; `token` is empty for lasting ones. No function of this package writes `secretKey` or `token` into an
+/// error or a text.
+export class Credentials {
+    accessKey: String
+    secretKey: String
+    token: String
+
+    fn init(self, accessKey: String, secretKey: String) {
+        self.accessKey = accessKey
+        self.secretKey = secretKey
+        self.token = String()
+    }
+}
+
+/// A name and a value of a query, both as they are meant, not encoded.
+export struct Param {
+    name: String
+    value: String
+}
+
+export fn param(name: str, value: str) -> Param { return Param { name: String(name), value: String(value) } }
+
+/// Hex of the SHA-256 of `data`, the hash of a payload.
+export fn hashHex(data: str) -> String {
+    local digest: [u8; 32] = [0; 32]
+    sha256(data.ptr, data.len, &digest[0])
+    return hex(&digest)
+}
+
+fn hex(digest: *[u8; 32]) -> String {
+    local out: [u8; 64] = [0; 64]
+    hexEncode(&(*digest)[0], 32, &out[0])
+    return String(fromParts(&out[0], 64))
+}
+
+fn mac(key: str, message: str) -> [u8; 32] {
+    local out: [u8; 32] = [0; 32]
+    hmac(DIGEST_SHA256, key.ptr, key.len, message.ptr, message.len, &out[0])
+    return out
+}
+
+/// Inserts `p` behind everything that does not come after it: by name, and with `byValue` also by value.
+fn insertSorted(list: *Vec<Param>, p: Param, byValue: bool) {
+    local at = list.length()
+    while at > 0 {
+        local before = list.get(at - 1)
+        local order = p.name.compare(before.name.asStr())
+        if order == 0 && byValue { order = p.value.compare(before.value.asStr()) }
+        if order >= 0 { break }
+        at--
+    }
+    list.insert(at, p)
+}
+
+/// The query in the form that is signed and sent: names and values encoded, the pairs in order.
+export fn canonicalQuery(params: *Vec<Param>) -> String {
+    local encoded = Vec<Param>()
+    for p in params {
+        insertSorted(&encoded, Param { name: pctEncode(p.name.asStr()), value: pctEncode(p.value.asStr()) }, true)
+    }
+    local out = String()
+    for p in encoded {
+        if out.length() > 0 { out.push(b'&') }
+        out.append(&p.name)
+        out.push(b'=')
+        out.append(&p.value)
+    }
+    return out
+}
+
+/// Without spaces at the ends, and with one space where there were several.
+fn squeezed(value: str) -> String {
+    local out = String()
+    local gap = false
+    for b in value {
+        if b == b' ' || b == b'\t' {
+            gap = out.length() > 0
+            continue
+        }
+        if gap { out.push(b' ') }
+        gap = false
+        out.push(b)
+    }
+    return out
+}
+
+/// The header block of the canonical request and the list of the signed names. `host` is signed with the headers.
+fn canonicalHeaders(headers: *Headers, host: *String) -> (String, String) {
+    local fields = Vec<Param>()
+    insertSorted(&fields, Param { name: String("host"), value: host.clone() }, false)
+    for h in headers.items {
+        local name = h.name.toLowerAscii()
+        if name.equals("authorization") || name.equals("host") { continue }
+        insertSorted(&fields, Param { name: name, value: squeezed(h.value.asStr()) }, false)
+    }
+    local block = String()
+    local names = String()
+    local previous = String()
+    for f in fields {
+        if f.name.equals(&previous) {
+            block.push(b',')
+            block.append(&f.value)
+            continue
+        }
+        if block.length() > 0 { block.push(b'\n') }
+        block.append(&format("{}:{}", &f.name, &f.value))
+        if names.length() > 0 { names.push(b';') }
+        names.append(&f.name)
+        previous = f.name.clone()
+    }
+    block.push(b'\n')
+    return (block, names)
+}
+
+/// `YYYYMMDDTHHMMSSZ`.
+fn timestamp(seconds: i64) -> String {
+    local d = fromUnixSeconds(seconds)
+    return format("{:04}{:02}{:02}T{:02}{:02}{:02}Z", d.year, d.month, d.day, d.hour, d.minute, d.second)
+}
+
+fn scopeOf(at: *String, region: *String, service: str) -> String {
+    return format("{}/{}/{}/aws4_request", &at.slice(0, 8), region, service)
+}
+
+/// The signature of a canonical request that was made at `at`.
+fn signature(canonical: *String, at: *String, keys: *Credentials, region: *String, service: str) -> String {
+    local scope = scopeOf(at, region, service)
+    local text = format("AWS4-HMAC-SHA256\n{}\n{}\n{}", at, &scope, &hashHex(canonical.asStr()))
+    local prefixed = String("AWS4")
+    prefixed.append(&keys.secretKey)
+    local date = at.slice(0, 8)
+    local key = mac(prefixed.asStr(), date.asStr())
+    key = mac(fromParts(&key[0], 32), region.asStr())
+    key = mac(fromParts(&key[0], 32), service)
+    key = mac(fromParts(&key[0], 32), "aws4_request")
+    local signed = mac(fromParts(&key[0], 32), text.asStr())
+    return hex(&signed)
+}
+
+/// Signs a request made at `seconds`: adds `x-amz-date`, the session token and `Authorization` to `headers`; what is in `headers`
+/// already is signed too. `path` is encoded, `query` comes from `canonicalQuery`, `payload` is what `x-amz-content-sha256` says.
+export fn sign(headers: *Headers, method: str, host: *String, path: *String, query: *String, payload: *String,
+               keys: *Credentials, region: *String, service: str, seconds: i64) {
+    local at = timestamp(seconds)
+    headers.set("x-amz-date", &at)
+    if keys.token.length() > 0 { headers.set("x-amz-security-token", &keys.token) }
+    local (block, names) = canonicalHeaders(headers, host)
+    local canonical = format("{}\n{}\n{}\n{}\n{}\n{}", method, path, query, &block, &names, payload)
+    local s = signature(&canonical, &at, keys, region, service)
+    headers.set("Authorization", &format("AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}",
+                                         &keys.accessKey, &scopeOf(&at, region, service), &names, &s))
+}
+
+/// The query of a URL that carries its own signature, valid from `seconds` on for `expires` seconds. `params` are the query of the
+/// request itself; `headers` are those that the caller of the URL must send as they are.
+export fn presign(method: str, host: *String, path: *String, params: *Vec<Param>, headers: *Headers, payload: *String,
+                  keys: *Credentials, region: *String, service: str, seconds: i64, expires: i64) -> String {
+    local at = timestamp(seconds)
+    local (block, names) = canonicalHeaders(headers, host)
+    local all = Vec<Param>()
+    for p in params { all.push(Param { name: p.name.clone(), value: p.value.clone() }) }
+    all.push(param("X-Amz-Algorithm", "AWS4-HMAC-SHA256"))
+    all.push(param("X-Amz-Credential", format("{}/{}", &keys.accessKey, &scopeOf(&at, region, service)).asStr()))
+    all.push(param("X-Amz-Date", at.asStr()))
+    all.push(param("X-Amz-Expires", format("{}", expires).asStr()))
+    all.push(param("X-Amz-SignedHeaders", names.asStr()))
+    if keys.token.length() > 0 { all.push(param("X-Amz-Security-Token", keys.token.asStr())) }
+    local query = canonicalQuery(&all)
+    local canonical = format("{}\n{}\n{}\n{}\n{}\n{}", method, path, &query, &block, &names, payload)
+    query.append("&X-Amz-Signature=")
+    query.append(&signature(&canonical, &at, keys, region, service))
+    return query
+}
+
+/// The signature at the end of an Authorization header or a presigned query.
+fn endsIn(text: String, expected: str) -> bool { return text.endsWith(expected) && text.length() > expected.len }
+
+/// Signs a request with the account of the S3 documentation at 2013-05-24T00:00:00Z.
+fn s3Example(headers: *Headers, method: str, path: str, query: str, payload: *String) -> String {
+    local keys = Credentials(String("AKIAIOSFODNN7EXAMPLE"), String("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"))
+    headers.set("x-amz-content-sha256", payload)
+    local host = String("examplebucket.s3.amazonaws.com")
+    sign(headers, method, &host, &String(path), &String(query), payload, &keys, &String("us-east-1"), "s3", 1369353600)
+    return headers.get("Authorization").unwrap()
+}
+
+/// The account and the time of the AWS test suite.
+fn suiteKeys() -> Credentials { return Credentials(String("AKIDEXAMPLE"), String("wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY")) }
+
+define SUITE_AT = 1440938160
+define EMPTY_HASH = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+fn suite(method: str, headers: *Headers, params: *Vec<Param>, keys: *Credentials, payload: str) -> String {
+    local host = String("example.amazonaws.com")
+    sign(headers, method, &host, &String("/"), &canonicalQuery(params), &String(payload), keys, &String("us-east-1"), "service",
+         SUITE_AT)
+    return headers.get("Authorization").unwrap()
+}
+
+fn suiteUrl(headers: *Headers, params: *Vec<Param>, keys: *Credentials) -> String {
+    local host = String("example.amazonaws.com")
+    return presign("GET", &host, &String("/"), params, headers, &String(EMPTY_HASH), keys, &String("us-east-1"), "service", SUITE_AT,
+                   3600)
+}
+
+@test fn signaturesMatchTheS3Documentation() {
+    local empty = String(EMPTY_HASH)
+    local get = Headers()
+    get.add("Range", "bytes=0-9")
+    assert!(endsIn(s3Example(&get, "GET", "/test.txt", "", &empty),
+                   "Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"))
+    assert!(!get.has("host"))
+
+    local put = Headers()
+    put.add("Date", "Fri, 24 May 2013 00:00:00 GMT")
+    put.add("x-amz-storage-class", "REDUCED_REDUNDANCY")
+    assert!(endsIn(s3Example(&put, "PUT", "/test%24file.text", "", &hashHex("Welcome to Amazon S3.")),
+                   "Signature=98ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd"))
+
+    local list = Headers()
+    assert!(endsIn(s3Example(&list, "GET", "/", "max-keys=2&prefix=J", &empty),
+                   "Signature=34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7"))
+
+    local params = Vec<Param>()
+    params.push(param("lifecycle", ""))
+    local lifecycle = Headers()
+    assert!(endsIn(s3Example(&lifecycle, "GET", "/", canonicalQuery(&params).asStr(), &empty),
+                   "Signature=fea454ca298b7da1c68078a5d1bdbfbbe0d65c699e0f91ac7a200a0136783543"))
+}
+
+@test fn aPresignedUrlMatchesTheS3Documentation() {
+    local keys = Credentials(String("AKIAIOSFODNN7EXAMPLE"), String("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"))
+    local host = String("examplebucket.s3.amazonaws.com")
+    local query = presign("GET", &host, &String("/test.txt"), &Vec<Param>(), &Headers(), &String("UNSIGNED-PAYLOAD"), &keys,
+                          &String("us-east-1"), "s3", 1369353600, 86400)
+    assert!(endsIn(query.clone(), "X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404"))
+    assert!(!query.contains("wJalrXUtnFEMI"))
+}
+
+@test fn repeatedAndSpacedFieldsMatchTheAwsSuite() {
+    local keys = suiteKeys()
+    local none = Vec<Param>()
+    local repeated = Headers()
+    repeated.add("My-Header1", "value2")
+    repeated.add("My-Header1", "value2")
+    repeated.add("My-Header1", "value1")
+    assert!(endsIn(suite("GET", &repeated, &none, &keys, EMPTY_HASH),
+                   "Signature=c9d5ea9f3f72853aea855b47ea873832890dbdd183b4468f858259531a5138ea"))
+    local spaced = Headers()
+    spaced.add("My-Header1", " value1")
+    spaced.add("My-Header2", " \"a   b   c\"")
+    assert!(endsIn(suite("GET", &spaced, &none, &keys, EMPTY_HASH),
+                   "Signature=acc3ed3afb60bb290fc8d2dd0098b9911fcaa05412b367055dee359757a9c736"))
+}
+
+@test fn queriesMatchTheAwsSuite() {
+    local keys = suiteKeys()
+    local two = Vec<Param>()
+    two.push(param("Param2", "value2"))
+    two.push(param("Param1", "value1"))
+    local a = Headers()
+    assert!(endsIn(suite("GET", &a, &two, &keys, EMPTY_HASH),
+                   "Signature=b97d918cfa904a5beff61c982a1b6f458b799221646efd99d3219ec94cdf2500"))
+    assert!(endsIn(suiteUrl(&Headers(), &two, &keys),
+                   "X-Amz-Signature=86012e2c9ad4d77369f5d81c11f75158aae4f895a085212cc6d3f923d300bed5"))
+
+    local utf = Vec<Param>()
+    utf.push(param("ሴ", "bar"))
+    local b = Headers()
+    assert!(endsIn(suite("GET", &b, &utf, &keys, EMPTY_HASH),
+                   "Signature=2cdec8eed098649ff3a119c94853b13c643bcf08f8b0a1d91e12c9027818dd04"))
+    assert!(endsIn(suiteUrl(&Headers(), &utf, &keys),
+                   "X-Amz-Signature=0bdd809b1519ac4f0c1dc3540e2cc46bd0c7f778eda408b2ebf3b913d21ff600"))
+}
+
+@test fn aSessionTokenIsSignedAsInTheAwsSuite() {
+    local keys = suiteKeys()
+    keys.token = String("6e86291e8372ff2a2260956d9b8aae1d763fbf315fa00fa31553b73ebf194267")
+    local none = Vec<Param>()
+    local headers = Headers()
+    assert!(endsIn(suite("GET", &headers, &none, &keys, EMPTY_HASH),
+                   "Signature=07ec1639c89043aa0e3e2de82b96708f198cceab042d4a97044c66dd9f74e7f8"))
+    assert!(endsIn(suiteUrl(&Headers(), &none, &keys),
+                   "X-Amz-Signature=7ff2b50b376cb4d151970630573d6291dc128cc5c2a12ffb237f73cc53f67b6c"))
+}
+
+@test fn aSignedBodyMatchesTheAwsSuite() {
+    local keys = suiteKeys()
+    local hash = hashHex("Param1=value1")
+    local headers = Headers()
+    headers.add("Content-Type", "application/x-www-form-urlencoded")
+    headers.add("Content-Length", "13")
+    headers.add("x-amz-content-sha256", &hash)
+    assert!(endsIn(suite("POST", &headers, &Vec<Param>(), &keys, hash.asStr()),
+                   "Signature=d3875051da38690788ef43de4db0d8f280229d82040bfac253562e56c3f20e0b"))
+}

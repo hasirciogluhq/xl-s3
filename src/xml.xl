@@ -1,5 +1,5 @@
 // The little XML that S3 answers with: flat elements without attributes that matter, found by name.
-from "std" import String, Option, decimal, assert
+from "std" import String, Option, assert
 from "std/str/chars" import hexValue
 from "std/str/search" import findFrom
 
@@ -26,15 +26,42 @@ export fn textOf(xml: *String, tag: str) -> String {
     return unescape(&found.unwrap().0)
 }
 
-/// Resolves the five named entities and the numeric ones; anything else stays as it is.
+/// The `Code` of an error document, "" without one. It goes into errors and logs, so only a short word is let through: a server
+/// cannot put a key, a signature or a line of its own there.
+export fn errorCode(xml: *String) -> String {
+    local code = textOf(xml, "Code")
+    if code.length() > 64 { return String() }
+    for b in code.asStr() {
+        local word = b >= b'a' && b <= b'z' || b >= b'A' && b <= b'Z' || b >= b'0' && b <= b'9' || b == b'.' || b == b'_'
+        if !word { return String() }
+    }
+    return code
+}
+
+/// `text` as the content of an element.
+export fn escape(text: *String) -> String {
+    local out = String()
+    for b in text.asStr() {
+        if b == b'&' { out.append("&amp;") }
+        else if b == b'<' { out.append("&lt;") }
+        else if b == b'>' { out.append("&gt;") }
+        else { out.push(b) }
+    }
+    return out
+}
+
+/// Resolves the five named entities and the numeric ones; anything else stays as it is. There are no entities of a document's
+/// own, so nothing expands to more than it was.
 export fn unescape(text: *String) -> String {
     local out = String()
     local i: usize = 0
     while i < text.length() {
         if text.at(i) == b'&' {
-            local end = findFrom(text.asStr(), ";", i)
-            if end > 0 && end as usize - i <= 10 && resolve(&text.slice(i + 1, end as usize - i - 1), &out) {
-                i = end as usize + 1
+            // The longest entity is `&#x10FFFF;`; looking further would take quadratic time on a row of `&`.
+            local end = i + 1
+            while end < text.length() && end - i <= 10 && text.at(end) != b';' { end++ }
+            if end < text.length() && end - i <= 10 && resolve(&text.slice(i + 1, end - i - 1), &out) {
+                i = end + 1
                 continue
             }
         }
@@ -58,13 +85,16 @@ fn resolve(name: *String, out: *String) -> bool {
     return true
 }
 
+/// The number of `#38` or `#x26`, -1 when it is none. `name` is short: `unescape` bounds it.
 fn codePoint(name: *String) -> i64 {
-    if !name.startsWith("#x") { return decimal(&name.slice(1, name.length() - 1)) }
+    local hex = name.startsWith("#x")
+    local start: usize = hex ? 2 : 1
+    if name.length() <= start { return -1 }
     local value: i64 = 0
-    for b in name.asStr()[2..name.length()] {
+    for b in name.asStr()[start..name.length()] {
         local digit = hexValue(b)
-        if digit < 0 { return -1 }
-        value = value * 16 + digit as i64
+        if digit < 0 || !hex && digit > 9 { return -1 }
+        value = value * (hex ? 16 : 10) + digit as i64
     }
     return value
 }
@@ -87,6 +117,33 @@ fn pushUtf8(out: *String, c: u32) {
     assert!(unescape(&String("a&amp;lt;b &lt;&gt;&quot;&apos;")).equals("a&lt;b <>\"'"))
     assert!(unescape(&String("&#x26;&#38;&#xFC;&#8364;&#x1F600;")).equals("&&ü€😀"))
     assert!(unescape(&String("a & b &none; &")).equals("a & b &none; &"))
+}
+
+@test fn declaredEntitiesDoNotExpand() {
+    local bomb = String("<!DOCTYPE x [<!ENTITY a \"aaaaaaaaaa\"><!ENTITY b \"&a;&a;&a;&a;\">]><Key>&b;</Key>")
+    assert!(textOf(&bomb, "Key").equals("&b;"))
+}
+
+@test fn aRowOfAmpersandsIsReadOnce() {
+    local many = String(2000000 as usize, b'&')
+    assert!(unescape(&many).length() == 2000000)
+}
+
+@test fn onlyAShortWordIsAnErrorCode() {
+    assert!(errorCode(&String("<Error><Code>SlowDown</Code></Error>")).equals("SlowDown"))
+    for bad in ["<Code>a b</Code>", "<Code>x&#10;y</Code>", "<Code>AWS4-HMAC-SHA256 Credential=k/1</Code>", "<Code></Code>", "<x/>"] {
+        assert!(errorCode(&String(*bad)).length() == 0)
+    }
+    local long = String("<Code>")
+    long.append(&String(65 as usize, b'a'))
+    long.append("</Code>")
+    assert!(errorCode(&long).length() == 0)
+}
+
+@test fn whatIsEscapedReadsBack() {
+    local text = String("a<b>&\"c\"")
+    assert!(escape(&text).equals("a&lt;b&gt;&amp;\"c\""))
+    assert!(unescape(&escape(&text)).equals(&text))
 }
 
 @test fn elementsAreFoundInOrder() {

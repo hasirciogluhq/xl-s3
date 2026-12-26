@@ -1,0 +1,234 @@
+// What a hostile caller value or a hostile server must not achieve. docs/security.md names each attack and its test here.
+from "std" import String, Result, format, Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectFalse, expectEqStr
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
+from "../src/index" import Bucket, Credentials, S3Config, S3Error, describe, startUpload, openWriter
+from "fake" import Server, play, playWith, text, settings, testKeys
+
+define SECRET = "very-secret-key"
+
+fn says<V>(r: Result<V, S3Error>) -> String {
+    if r.isOk() { return String("ok") }
+    local e = r.unwrapErr()
+    return describe(&e)
+}
+
+/// The signature and the headers of a request are for one host. A redirect is reported, and the other host is never asked.
+fn followsNoRedirect(t: *T) {
+    local ctx = FiberContext()
+    local first = Server(&ctx)
+    local other = Server(&ctx)
+    local there = format("Location: {}/box/k\r\nx-amz-bucket-region: eu-west-1", &other.endpoint())
+    first.addWith(301, there.asStr(), "<Error><Code>PermanentRedirect</Code></Error>")
+    first.addWith(307, there.asStr(), "")
+    first.addWith(302, there.asStr(), "")
+    first.addWith(400, "x-amz-bucket-region: eu-west-1", "<Error><Code>AuthorizationHeaderMalformed</Code></Error>")
+    ctx.spawn(|| { first.serve() })
+    ctx.spawn(|| { other.serve() })
+    ctx.spawn(|| {
+        local b = Bucket.open(&ctx, settings(first.endpoint()), testKeys()).unwrap()
+        local k = String("k")
+        expectEqStr(t, says(b.get(&k)).asStr(), "redirected: the bucket is in region eu-west-1")
+        expectEqStr(t, says(b.put(&k, &k)).asStr(), "redirected: the bucket is in region eu-west-1")
+        expectEqStr(t, says(b.get(&k)).asStr(), "refused: 302 ")
+        expectEqStr(t, says(b.get(&k)).asStr(), "redirected: the bucket is in region eu-west-1")
+        first.listener.close()
+        other.listener.close()
+    })
+    ctx.run()
+    expectEq(t, first.requests.length() as i64, 4)
+    expectEq(t, other.accepted, 0)
+}
+
+/// The region of a redirect is a value of the server: only a host label is passed on.
+fn passesNoHostileRegion(t: *T) {
+    play(t, |s: *Server| { s.addWith(301, "x-amz-bucket-region: x.evil.example/#", "") }, 1, |b: *Bucket, s: *Server| {
+        expectEqStr(t, says(b.get(&String("k"))).asStr(), "redirected to another endpoint")
+    })
+    local ctx = FiberContext()
+    for region in ["", "eu west", "evil.example", "a/b", "x\r\ny"] {
+        local config = settings(String("http://127.0.0.1:9"))
+        config.region = String(*region)
+        expectEqStr(t, says(Bucket.open(&ctx, config, testKeys())).asStr(), "not sent: the region")
+    }
+}
+
+/// An empty key or a `..` segment would address the bucket or another object. Nothing is sent.
+fn refusesKeysThatAddressSomethingElse(t: *T) {
+    play(t, |s: *Server| { }, 0, |b: *Bucket, s: *Server| {
+        for name in ["", ".", "..", "../other/k", "a/../../k", "a/./b"] {
+            local key = String(*name)
+            local body = String("x")
+            expectEqStr(t, says(b.delete(&key)).asStr(), "not sent: the key")
+            expectEqStr(t, says(b.put(&key, &body)).asStr(), "not sent: the key")
+            expectEqStr(t, says(b.get(&key)).asStr(), "not sent: the key")
+            expectEqStr(t, says(b.getRange(&key, 0, 1)).asStr(), "not sent: the key")
+            expectEqStr(t, says(b.head(&key)).asStr(), "not sent: the key")
+            expectEqStr(t, says(b.read(&key)).asStr(), "not sent: the key")
+            expectEqStr(t, says(b.copy(&key, &body)).asStr(), "not sent: the source key")
+            expectEqStr(t, says(b.presignGet(&key, 60)).asStr(), "not sent: the key")
+            expectEqStr(t, says(startUpload(b, &key)).asStr(), "not sent: the key")
+            expectEqStr(t, says(openWriter(b, &key)).asStr(), "not sent: the key")
+        }
+    })
+}
+
+/// A key stays a path: its `?`, `#`, `&` and line breaks cannot add a query, a header or a request.
+fn encodesKeys(t: *T) {
+    play(t, |s: *Server| { for i in 0..4 { s.add(204, "") } }, 4, |b: *Bucket, s: *Server| {
+        b.delete(&String("x?acl")).unwrap()
+        b.delete(&String("a\r\nX-Evil: 1\r\n\r\nGET /")).unwrap()
+        b.delete(&String("/lead")).unwrap()
+        b.delete(&String("%2e%2e/x")).unwrap()
+        expectEqStr(t, s.requests.get(0).asStr(), "DELETE /box/x%3Facl")
+        expectEqStr(t, s.requests.get(1).asStr(), "DELETE /box/a%0D%0AX-Evil%3A%201%0D%0A%0D%0AGET%20/")
+        expectEqStr(t, s.requests.get(2).asStr(), "DELETE /box//lead")
+        expectEqStr(t, s.requests.get(3).asStr(), "DELETE /box/%252e%252e/x")
+        expectFalse(t, s.heads.get(1).contains("X-Evil"))
+    })
+}
+
+/// A value with a line break cannot become a header of its own, and the failure does not show the value.
+fn refusesLineBreaksInHeaders(t: *T) {
+    play(t, |s: *Server| { }, 0, |b: *Bucket, s: *Server| {
+        local k = String("k")
+        local said = says(b.put(&k, &k, "text/plain\r\nx-amz-acl: public-read"))
+        expectTrue(t, said.startsWith("not sent: "))
+        expectFalse(t, said.contains("public-read"))
+        local etag = String("\"a\"\r\nx-amz-acl: public-read")
+        expectTrue(t, says(b.putIfMatch(&k, &k, &etag)).startsWith("not sent: "))
+    })
+    local ctx = FiberContext()
+    local s = Server(&ctx)
+    ctx.spawn(|| { s.serve() })
+    ctx.spawn(|| {
+        local keys = Credentials(String("AKID\r\nX-Evil: 1"), String(SECRET))
+        keys.token = String("token\r\nX-Evil: 2")
+        local b = Bucket.open(&ctx, settings(s.endpoint()), keys).unwrap()
+        local said = says(b.get(&String("k")))
+        expectTrue(t, said.startsWith("not sent: "))
+        expectFalse(t, said.contains(SECRET) || said.contains("token") || said.contains("AKID"))
+        s.listener.close()
+    })
+    ctx.run()
+    expectEq(t, s.requests.length() as i64, 0)
+}
+
+/// What a server echoes does not reach the text of a failure unless it is a short word.
+fn showsNoSecret(t: *T) {
+    playWith(t, |s: *Server| {
+        s.add(403, "<Error><Code>AWS4 very-secret-key</Code><Message>very-secret-key</Message></Error>")
+        s.add(400, "<Error><Code>Bad very-secret-key</Code></Error>")
+    }, |c: *S3Config| { }, 2, |b: *Bucket, s: *Server| {
+        local k = String("k")
+        expectEqStr(t, says(b.get(&k)).asStr(), "access denied: ")
+        expectEqStr(t, says(b.get(&k)).asStr(), "refused: 400 ")
+        for head in s.heads { expectFalse(t, head.contains(SECRET)) }
+    })
+}
+
+/// Over plain HTTP nothing else would notice a changed body, so it is signed even when `unsignedPayload` is set.
+fn signsBodiesOverHttp(t: *T) {
+    playWith(t, |s: *Server| { s.add(200, "") }, |c: *S3Config| { c.unsignedPayload = true }, 1, |b: *Bucket, s: *Server| {
+        b.put(&String("k"), &String("abc")).unwrap()
+        expectTrue(t, s.heads.get(0).contains("x-amz-content-sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"))
+    })
+}
+
+/// A presigned URL carries a signature, never the secret.
+fn presignsWithoutTheSecret(t: *T) {
+    play(t, |s: *Server| { }, 0, |b: *Bucket, s: *Server| {
+        local url = b.presignGet(&String("a b"), 60).unwrap()
+        expectTrue(t, url.startsWith("http://127.0.0.1:") && url.contains("/box/a%20b?X-Amz-Algorithm=AWS4-HMAC-SHA256&"))
+        expectTrue(t, url.contains("X-Amz-Expires=60&") && url.contains("&X-Amz-Signature="))
+        expectFalse(t, url.contains(SECRET))
+        expectTrue(t, b.presignPut(&String("k"), 604800).isOk())
+        for seconds in [0, -1, 604801] {
+            expectEqStr(t, says(b.presignGet(&String("k"), *seconds as i64)).asStr(), "not sent: the time the URL is valid")
+        }
+    })
+}
+
+/// A document cannot define entities of its own, so a small answer stays small.
+fn expandsNoEntities(t: *T) {
+    play(t, |s: *Server| {
+        s.add(200, "<!DOCTYPE l [<!ENTITY a \"aaaaaaaaaa\"><!ENTITY b \"&a;&a;&a;&a;&a;\">]><ListBucketResult><Contents><Key>&b;</Key><Size>1</Size></Contents></ListBucketResult>")
+    }, 1, |b: *Bucket, s: *Server| {
+        local page = b.listPage(&String(), &String(), 10).unwrap()
+        expectEqStr(t, page.objects.get(0).key.asStr(), "&b;")
+    })
+}
+
+/// Answers have a limit, announced or not, and it is checked before the room for them is made.
+fn takesNoOversizedAnswer(t: *T) {
+    play(t, |s: *Server| {
+        s.raw(String("HTTP/1.1 200 OK\r\nContent-Length: 16777217\r\n\r\n"), true)
+        s.raw(String("HTTP/1.1 500 X\r\nContent-Length: 1048577\r\n\r\n"), true)
+        s.raw(String("HTTP/1.1 200 OK\r\nContent-Length: 999999999999999\r\n\r\n"), true)
+    }, 3, |b: *Bucket, s: *Server| {
+        expectEqStr(t, says(b.listPage(&String(), &String(), 10)).asStr(), "the answer is over its limit")
+        expectEqStr(t, says(b.get(&String("k"))).asStr(), "the answer is over its limit")
+        expectEqStr(t, says(b.get(&String("k"))).asStr(), "the answer is over its limit")
+    })
+    playWith(t, |s: *Server| {
+        s.raw(String("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n"), false)
+        s.add(200, "abcde")
+    }, |c: *S3Config| { c.maxObject = 4 }, 2, |b: *Bucket, s: *Server| {
+        expectEqStr(t, says(b.get(&String("k"))).asStr(), "the answer is over its limit")
+        expectEqStr(t, says(b.get(&String("k"))).asStr(), "the answer is over its limit")
+    })
+}
+
+/// A listing that does not move on is not asked for without end.
+fn endsAListingThatRepeats(t: *T) {
+    play(t, |s: *Server| {
+        for i in 0..5 {
+            s.add(200, "<ListBucketResult><IsTruncated>true</IsTruncated><Contents><Key>a</Key><Size>1</Size></Contents></ListBucketResult>")
+        }
+    }, 2, |b: *Bucket, s: *Server| { expectEqStr(t, says(b.list(&String())).asStr(), "the answer is not valid") })
+}
+
+fn checksTheChecksum(t: *T) {
+    play(t, |s: *Server| {
+        s.addWith(200, "x-amz-checksum-crc32: y/Q5Jg==", "123456789")
+        s.addWith(200, "x-amz-checksum-crc32: y/Q5Jg==", "123456780")
+        s.addWith(200, "x-amz-checksum-crc64nvme: AAAAAAAAAAA=", "123456789")
+    }, 3, |b: *Bucket, s: *Server| {
+        local k = String("k")
+        expectEqStr(t, text(b.get(&k)).asStr(), "123456789")
+        expectTrue(t, s.heads.get(0).contains("x-amz-checksum-mode: ENABLED"))
+        expectEqStr(t, text(b.get(&k)).asStr(), "the content does not match its checksum")
+        local r = b.read(&k).unwrap()
+        local out = String()
+        local last: String = String()
+        while true {
+            local got = r.read(&out, 4)
+            if got.isErr() {
+                local e = got.unwrapErr()
+                last = describe(&e)
+                break
+            }
+            if got.unwrap() == 0 { break }
+        }
+        expectEqStr(t, last.asStr(), "the content does not match its checksum")
+        // It stays failed.
+        expectTrue(t, r.read(&out, 4).isErr())
+    })
+}
+
+@entry fn main() -> i32 {
+    local s = Suite { }
+    suiteInit(&s)
+    test(&s, "does not follow a redirect", followsNoRedirect)
+    test(&s, "passes on no hostile region", passesNoHostileRegion)
+    test(&s, "refuses keys that address something else", refusesKeysThatAddressSomethingElse)
+    test(&s, "keeps a key in the path", encodesKeys)
+    test(&s, "refuses line breaks in header values", refusesLineBreaksInHeaders)
+    test(&s, "shows no secret in a failure", showsNoSecret)
+    test(&s, "signs bodies over plain HTTP", signsBodiesOverHttp)
+    test(&s, "presigns without giving away the secret", presignsWithoutTheSecret)
+    test(&s, "expands no entities", expandsNoEntities)
+    test(&s, "takes no oversized answer", takesNoOversizedAnswer)
+    test(&s, "ends a listing that repeats itself", endsAListingThatRepeats)
+    test(&s, "checks the checksum of an object", checksTheChecksum)
+    return suiteRun(&s)
+}

@@ -1,0 +1,95 @@
+// When an answer is worth another attempt, and how long to wait before it. Pure rules.
+from "std" import String, Option, Xoshiro256, assert
+from "github.com/hasirciogluhq/xl-http" import Headers, parseHttpDate
+
+/// What an answer says about another attempt.
+export enum Verdict: u8 {
+    /// A new attempt would get the same.
+    Final
+    /// The server did not carry the request out and asks to come back.
+    Later
+    /// The server may have carried the request out, or part of it.
+    Unsure
+}
+
+/// `code` is the `Code` of the error in the body, "" when there is none. A 200 can carry one (CompleteMultipartUpload, CopyObject).
+export fn judge(status: u16, code: *String) -> Verdict {
+    if code.equals("SlowDown") || code.equals("ServiceUnavailable") { return Verdict.Later }
+    if code.equals("InternalError") || code.equals("RequestTimeout") { return Verdict.Unsure }
+    switch status {
+        case 429, 503 { return Verdict.Later }
+        case 408, 500, 502, 504 { return Verdict.Unsure }
+        case 409 {
+            local conflict = code.equals("ConditionalRequestConflict") || code.equals("OperationAborted")
+            return conflict ? Verdict.Later : Verdict.Final
+        }
+        default { return Verdict.Final }
+    }
+}
+
+/// A random time under a limit that doubles with each attempt, so that many clients do not come back at once. `n` counts from 1.
+export fn backoff(n: i32, firstMs: i64, maxMs: i64, random: *Xoshiro256) -> i64 {
+    local limit = firstMs < maxMs ? firstMs : maxMs
+    for i in 1..n { if limit < maxMs { limit *= 2 } }
+    if limit > maxMs { limit = maxMs }
+    return random.between(limit / 2, limit)
+}
+
+/// What `Retry-After` asks for in milliseconds, at most `maxMs`; 0 when it asks for nothing. It holds seconds or an HTTP date.
+export fn retryAfterMs(headers: *Headers, nowSeconds: i64, maxMs: i64) -> i64 {
+    local field = headers.get("Retry-After")
+    if field.isNone() { return 0 }
+    local text = field.unwrap()
+    local seconds: i64 = 0
+    local digits = text.length() > 0
+    for b in text.asStr() {
+        if b < b'0' || b > b'9' {
+            digits = false
+            break
+        }
+        if seconds <= maxMs { seconds = seconds * 10 + (b - b'0') as i64 }
+    }
+    if !digits {
+        local date = parseHttpDate(&text, 1970 + nowSeconds / 31556952)
+        if date.isNone() { return 0 }
+        seconds = date.unwrap() - nowSeconds
+    }
+    if seconds <= 0 { return 0 }
+    return seconds >= maxMs / 1000 ? maxMs : seconds * 1000
+}
+
+@test fn onlyABusyServerIsAskedAgain() {
+    local none = String()
+    assert!(judge(503, &none) == Verdict.Later && judge(429, &none) == Verdict.Later)
+    for status in [408, 500, 502, 504] { assert!(judge(*status as u16, &none) == Verdict.Unsure) }
+    for status in [200, 204, 301, 307, 400, 403, 404, 412, 501] { assert!(judge(*status as u16, &none) == Verdict.Final) }
+    assert!(judge(200, &String("InternalError")) == Verdict.Unsure && judge(200, &String("SlowDown")) == Verdict.Later)
+    assert!(judge(200, &String("AccessDenied")) == Verdict.Final)
+    assert!(judge(400, &String("RequestTimeout")) == Verdict.Unsure)
+    assert!(judge(409, &String("ConditionalRequestConflict")) == Verdict.Later && judge(409, &String("BucketNotEmpty")) == Verdict.Final)
+}
+
+@test fn theWaitDoublesUpToItsMaximum() {
+    local random = Xoshiro256()
+    for i in 0..50 {
+        local first = backoff(1, 100, 5000, &random)
+        local third = backoff(3, 100, 5000, &random)
+        local late = backoff(30, 100, 5000, &random)
+        assert!(first >= 50 && first <= 100 && third >= 200 && third <= 400 && late >= 2500 && late <= 5000)
+    }
+}
+
+@test fn retryAfterTakesSecondsOrADateAndHasALimit() {
+    local headers = Headers()
+    assert!(retryAfterMs(&headers, 0, 60000) == 0)
+    headers.set("Retry-After", "2")
+    assert!(retryAfterMs(&headers, 0, 60000) == 2000)
+    headers.set("Retry-After", "99999999999999999999999999")
+    assert!(retryAfterMs(&headers, 0, 60000) == 60000)
+    headers.set("Retry-After", "Sun, 06 Nov 1994 08:49:37 GMT")
+    assert!(retryAfterMs(&headers, 784111774, 60000) == 3000 && retryAfterMs(&headers, 784111800, 60000) == 0)
+    for bad in ["", "-1", "soon", "1.5"] {
+        headers.set("Retry-After", *bad)
+        assert!(retryAfterMs(&headers, 0, 60000) == 0)
+    }
+}

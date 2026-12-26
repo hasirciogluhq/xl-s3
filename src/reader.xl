@@ -1,0 +1,65 @@
+// An object that is read piece by piece, so that it need not fit in memory. It holds the connection until the last byte.
+from "std" import String, Result
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
+from "checksum" import Checksum
+from "error" import S3Error
+from "send" import httpFailure
+from "transport/pool" import Conn, Pool
+
+/// The body of an object. It belongs to the fiber context of its bucket, and the bucket must outlive it. Dropping it before the end
+/// closes the connection.
+export class ObjectReader {
+    pool: *Pool             // lent by the bucket
+    conn: *Conn             // nil once the body was read to the end, or failed
+    checksum: Checksum
+    done: bool
+    etag: String
+    length: u64             // bytes the answer announced; 0 when it did not say
+
+    fn init(self, pool: *Pool, conn: *Conn, checksum: Checksum, etag: String, length: u64) {
+        self.pool = pool
+        self.conn = conn
+        self.checksum = checksum
+        self.done = false
+        self.etag = etag
+        self.length = length
+    }
+
+    fn drop(self) {
+        if self.conn != nil { delete self.conn }
+    }
+
+    /// Appends at least one and at most `max` bytes to `out`: the count, 0 at the end of the object. `Checksum` comes in place of
+    /// that last 0 when the content is not the one the service holds. After a failure every read fails.
+    fn read(self, out: *String, max: usize) -> Result<usize, S3Error> {
+        if self.done { return Result.Ok(0) }
+        if self.conn == nil { return Result.Err(S3Error.Protocol) }
+        if max == 0 { return Result.Ok(0) }
+        local before = out.length()
+        local got = self.conn.http.read(out, max)
+        if got.isErr() {
+            self.close()
+            local e = got.unwrapErr()
+            return Result.Err(httpFailure(&e))
+        }
+        local n = got.unwrap()
+        if n > 0 {
+            self.checksum.update(out.asStr()[before..out.length()])
+            return Result.Ok(n)
+        }
+        if !self.checksum.matches() {
+            self.close()
+            return Result.Err(S3Error.Checksum)
+        }
+        self.done = true
+        self.pool.give(self.conn)
+        self.conn = nil
+        return Result.Ok(0)
+    }
+
+    fn close(self) {
+        if self.conn == nil { return }
+        delete self.conn
+        self.conn = nil
+    }
+}

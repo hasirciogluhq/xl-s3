@@ -1,0 +1,135 @@
+// An S3 service that plays a script, on the loopback interface: one answer for each request, in the order they come. It takes any
+// number of connections at once and records what it got.
+from "std" import String, Vec, Result, format, T, expectEq
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
+from "github.com/hasirciogluhq/xl-fiber/net" import TcpStream, TcpListener, listenTcp
+from "../src/index" import Bucket, S3Config, s3Config, Credentials, S3Error, describe
+
+/// What the server does with one request.
+export struct Reply {
+    bytes: String           // the answer as it is sent; "" for none
+    close: bool             // the connection ends after it
+    stallMs: i64            // waited before anything is sent
+}
+
+export class Server {
+    ctx: *FiberContext
+    listener: TcpListener
+    replies: Vec<Reply>
+    requests: Vec<String>       // "METHOD target", in order
+    heads: Vec<String>          // the header lines of each, one string
+    bodies: Vec<String>
+    accepted: i64               // connections
+
+    fn init(self, ctx: *FiberContext) {
+        self.ctx = ctx
+        self.listener = listenTcp(ctx, String("127.0.0.1"), 0).unwrap()
+        self.accepted = 0
+    }
+
+    fn add(self, status: i32, body: str) { self.addWith(status, "X-None: 1", body) }
+
+    /// An answer with one more header field, or several joined with "\r\n".
+    fn addWith(self, status: i32, field: str, body: str) {
+        self.raw(format("HTTP/1.1 {} X\r\n{}\r\nContent-Length: {}\r\n\r\n{}", status, field, body.len, body), false)
+    }
+
+    /// Sends `bytes` as they are; with `close` the connection ends after them.
+    fn raw(self, bytes: String, close: bool) { self.replies.push(Reply { bytes: bytes, close: close, stallMs: 0 }) }
+
+    /// The connection ends without an answer, as when it is lost.
+    fn lose(self) { self.raw(String(), true) }
+
+    /// No answer for `ms`, then the connection ends.
+    fn stall(self, ms: i64) { self.replies.push(Reply { bytes: String(), close: true, stallMs: ms }) }
+
+    fn endpoint(self) -> String { return format("http://127.0.0.1:{}", self.listener.port()) }
+
+    fn serve(self) {
+        while true {
+            local got = self.listener.accept()
+            if got.isErr() { return }
+            self.accepted++
+            local c = new TcpStream(self.ctx, -1)
+            *c = got.unwrap()
+            self.ctx.spawn(move || {
+                while self.answer(c) { }
+                delete c
+            })
+        }
+    }
+
+    fn answer(self, c: *TcpStream) -> bool {
+        local size: usize = 0
+        local first = String()
+        local head = String()
+        while true {
+            local got = c.readLine(10000)
+            if got.isErr() { return false }
+            local line = got.unwrap()
+            if line.isNone() { return false }
+            local text = line.unwrap()
+            if text.length() == 0 { break }
+            if first.length() == 0 {
+                first = text.slice(0, text.length() - 9)
+                continue
+            }
+            head.append(&text)
+            head.push(b'\n')
+            if text.startsWith("Content-Length: ") {
+                for b in text.asStr()[16..text.length()] { size = size * 10 + (b - b'0') as usize }
+            }
+        }
+        local body = String()
+        if size > 0 && c.readExact(&body, size).isErr() { return false }
+        local at = self.requests.length()
+        self.requests.push(first)
+        self.heads.push(head)
+        self.bodies.push(body)
+        if at >= self.replies.length() { return false }
+        local reply = self.replies.get(at)
+        if reply.stallMs > 0 { self.ctx.sleepFor(reply.stallMs) }
+        if reply.bytes.length() == 0 { return false }
+        return c.write(&reply.bytes).isOk() && !reply.close
+    }
+}
+
+/// The settings of a test: path style, and short waits.
+export fn settings(endpoint: String) -> S3Config {
+    local config = s3Config(endpoint, String("us-east-1"), String("box"))
+    config.pathStyle = true
+    config.delayMs = 2
+    return config
+}
+
+export fn testKeys() -> Credentials { return Credentials(String("AKIDTEST"), String("very-secret-key")) }
+
+/// Runs `body` with a bucket at a server that `fill` gave its script, with the settings that `tune` changed, and checks how many
+/// requests came.
+export fn playWith<A, C, F>(t: *T, fill: A, tune: C, requests: i64, body: F) {
+    local ctx = FiberContext()
+    local s = Server(&ctx)
+    fill(&s)
+    ctx.spawn(|| { s.serve() })
+    ctx.spawn(|| {
+        local config = settings(s.endpoint())
+        tune(&config)
+        local b = Bucket.open(&ctx, config, testKeys()).unwrap()
+        body(&b, &s)
+        s.listener.close()
+    })
+    ctx.run()
+    expectEq(t, s.requests.length() as i64, requests)
+}
+
+export fn play<A, F>(t: *T, fill: A, requests: i64, body: F) {
+    playWith(t, fill, |c: *S3Config| { }, requests, body)
+}
+
+/// The value, or the text of the failure.
+export fn text(r: Result<String, S3Error>) -> String {
+    switch r {
+        case Result.Ok(v) { return v.clone() }
+        case Result.Err(e) { return describe(&e) }
+    }
+}

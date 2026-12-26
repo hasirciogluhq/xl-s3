@@ -1,0 +1,218 @@
+// Connections that are kept, broken or cut off, and the bodies that are read and written piece by piece.
+from "std" import String, Vec, Result, format, Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectEqStr
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext, Task
+from "../src/index" import Bucket, S3Config, S3Error, ObjectReader, describe, openWriter
+from "fake" import Server, play, playWith, text, settings, testKeys
+
+define CUT = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc"
+define CUT_CHUNKED = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n"
+define CHUNKED = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n"
+define NO_LENGTH = "HTTP/1.1 200 OK\r\n\r\nabc"
+define STARTED = "<InitiateMultipartUploadResult><UploadId>u1</UploadId></InitiateMultipartUploadResult>"
+define DONE = "<CompleteMultipartUploadResult><ETag>&quot;all-2&quot;</ETag></CompleteMultipartUploadResult>"
+
+/// Everything a reader gives in pieces of `piece` bytes, or the text of its failure.
+fn drain(opened: Result<ObjectReader, S3Error>, piece: usize) -> String {
+    switch opened {
+        case Result.Err(e) { return describe(&e) }
+        case Result.Ok(r) {
+            local out = String()
+            while true {
+                local got = r.read(&out, piece)
+                if got.isErr() {
+                    local e = got.unwrapErr()
+                    return describe(&e)
+                }
+                if got.unwrap() == 0 { return out }
+            }
+        }
+    }
+}
+
+fn keepsAConnection(t: *T) {
+    play(t, |s: *Server| { for i in 0..4 { s.add(200, "x") } }, 4, |b: *Bucket, s: *Server| {
+        for i in 0..4 { expectEqStr(t, text(b.get(&String("k"))).asStr(), "x") }
+        expectEq(t, s.accepted, 1)
+        expectEq(t, b.sender.pool.size() as i64, 1)
+        b.closeIdle()
+        expectEq(t, b.sender.pool.size() as i64, 0)
+    })
+}
+
+/// A connection that the server closed while it was idle is seen before it is used: no attempt is spent on it.
+fn seesAClosedConnection(t: *T) {
+    playWith(t, |s: *Server| {
+        s.raw(String("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na"), true)
+        s.add(200, "b")
+    }, |c: *S3Config| { c.attempts = 1 }, 2, |b: *Bucket, s: *Server| {
+        expectEqStr(t, text(b.get(&String("k"))).asStr(), "a")
+        b.sender.ctx.sleepFor(20)
+        expectEqStr(t, text(b.get(&String("k"))).asStr(), "b")
+        expectEq(t, s.accepted, 2)
+    })
+}
+
+fn dropsAConnectionThatSpoke(t: *T) {
+    playWith(t, |s: *Server| {
+        s.raw(String("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\naHTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nevil"), false)
+        s.add(200, "b")
+    }, |c: *S3Config| { c.attempts = 1 }, 2, |b: *Bucket, s: *Server| {
+        expectEqStr(t, text(b.get(&String("k"))).asStr(), "a")
+        expectEqStr(t, text(b.get(&String("other"))).asStr(), "b")
+        expectEq(t, s.accepted, 2)
+    })
+}
+
+fn honoursClose(t: *T) {
+    play(t, |s: *Server| {
+        s.addWith(200, "Connection: close", "a")
+        s.add(200, "b")
+    }, 2, |b: *Bucket, s: *Server| {
+        expectEqStr(t, text(b.get(&String("k"))).asStr(), "a")
+        expectEq(t, b.sender.pool.size() as i64, 0)
+        expectEqStr(t, text(b.get(&String("k"))).asStr(), "b")
+        expectEq(t, s.accepted, 2)
+    })
+}
+
+fn keepsOnlySome(t: *T) {
+    playWith(t, |s: *Server| { for i in 0..6 { s.add(200, "x") } }, |c: *S3Config| { c.maxIdle = 2 }, 6,
+             |b: *Bucket, s: *Server| {
+        local tasks = Vec<Task>()
+        for i in 0..6 { tasks.push(b.sender.ctx.spawn(|| { expectEqStr(t, text(b.get(&String("k"))).asStr(), "x") })) }
+        for task in tasks { task.join() }
+        expectEq(t, s.accepted, 6)
+        expectEq(t, b.sender.pool.size() as i64, 2)
+    })
+    playWith(t, |s: *Server| { for i in 0..2 { s.add(200, "x") } }, |c: *S3Config| { c.idleMs = 20 }, 2,
+             |b: *Bucket, s: *Server| {
+        expectEqStr(t, text(b.get(&String("k"))).asStr(), "x")
+        b.sender.ctx.sleepFor(60)
+        expectEqStr(t, text(b.get(&String("k"))).asStr(), "x")
+        expectEq(t, s.accepted, 2)
+    })
+}
+
+/// A body that ends before its length, or before its last chunk, is a failure and never a short object.
+fn takesNoCutBody(t: *T) {
+    for cut in [CUT, CUT_CHUNKED] {
+        playWith(t, |s: *Server| { for i in 0..2 { s.raw(String(*cut), true) } }, |c: *S3Config| { c.attempts = 2 }, 2,
+                 |b: *Bucket, s: *Server| {
+            expectEqStr(t, text(b.get(&String("k"))).asStr(), "no answer: the connection ended early")
+        })
+        play(t, |s: *Server| { s.raw(String(*cut), true) }, 1, |b: *Bucket, s: *Server| {
+            expectEqStr(t, drain(b.read(&String("k")), 2).asStr(), "no answer: the connection ended early")
+        })
+    }
+    play(t, |s: *Server| {
+        s.raw(String(CUT), true)
+        s.add(200, "whole")
+    }, 2, |b: *Bucket, s: *Server| { expectEqStr(t, text(b.get(&String("k"))).asStr(), "whole") })
+}
+
+/// Over TCP nothing tells the end of a body without a length from a cut.
+fn takesNoBodyWithoutALength(t: *T) {
+    play(t, |s: *Server| { s.raw(String(NO_LENGTH), true) }, 1, |b: *Bucket, s: *Server| {
+        expectEqStr(t, text(b.get(&String("k"))).asStr(), "the answer is not valid")
+    })
+}
+
+fn refusesAServerThatIsNotThere(t: *T) {
+    local ctx = FiberContext()
+    local s = Server(&ctx)
+    local endpoint = s.endpoint()
+    s.listener.close()
+    ctx.spawn(|| {
+        local config = settings(endpoint.clone())
+        config.attempts = 2
+        local b = Bucket.open(&ctx, config, testKeys()).unwrap()
+        expectEqStr(t, text(b.get(&String("k"))).asStr(), "no answer: could not connect")
+    })
+    ctx.run()
+}
+
+fn readsInPieces(t: *T) {
+    play(t, |s: *Server| {
+        s.raw(String(CHUNKED), false)
+        s.add(200, "0123456789")
+        s.add(206, "34")
+        s.add(200, "whole")
+    }, 4, |b: *Bucket, s: *Server| {
+        expectEqStr(t, drain(b.read(&String("k")), 2).asStr(), "abcde")
+        expectEqStr(t, drain(b.read(&String("k")), 3).asStr(), "0123456789")
+        expectEqStr(t, drain(b.readRange(&String("k"), 3, 2), 100).asStr(), "34")
+        expectEq(t, b.sender.pool.size() as i64, 1)
+        expectEqStr(t, drain(b.readRange(&String("k"), 3, 2), 100).asStr(), "the answer is not valid")
+        expectEq(t, s.accepted, 1)
+    })
+}
+
+/// A reader that is dropped before the end closes its connection: the rest of the body must not be taken for the next answer.
+fn closesAnUnreadBody(t: *T) {
+    play(t, |s: *Server| {
+        s.add(200, "0123456789")
+        s.add(200, "b")
+    }, 2, |b: *Bucket, s: *Server| {
+        {
+            local r = b.read(&String("k")).unwrap()
+            local out = String()
+            expectTrue(t, r.read(&out, 3).isOk())
+        }
+        expectEq(t, b.sender.pool.size() as i64, 0)
+        expectEqStr(t, text(b.get(&String("k"))).asStr(), "b")
+        expectEq(t, s.accepted, 2)
+    })
+}
+
+/// What fits in one part is one `put`; more goes in parts of the set size.
+fn writesInPieces(t: *T) {
+    playWith(t, |s: *Server| {
+        s.addWith(200, "ETag: \"one\"", "")
+        s.add(200, STARTED)
+        s.addWith(200, "ETag: \"p1\"", "")
+        s.addWith(200, "ETag: \"p2\"", "")
+        s.add(200, DONE)
+    }, |c: *S3Config| { c.partSize = 4 }, 5, |b: *Bucket, s: *Server| {
+        local small = openWriter(b, &String("small")).unwrap()
+        small.write("ab").unwrap()
+        small.write("cd").unwrap()
+        expectEqStr(t, text(small.finish()).asStr(), "\"one\"")
+        local large = openWriter(b, &String("large")).unwrap()
+        large.write("abcdef").unwrap()
+        large.write("g").unwrap()
+        expectEqStr(t, text(large.finish()).asStr(), "\"all-2\"")
+        expectEqStr(t, s.bodies.get(0).asStr(), "abcd")
+        expectEqStr(t, s.bodies.get(2).asStr(), "abcd")
+        expectEqStr(t, s.bodies.get(3).asStr(), "efg")
+        expectTrue(t, s.requests.get(3).contains("partNumber=2&uploadId=u1"))
+    })
+    playWith(t, |s: *Server| {
+        s.add(200, STARTED)
+        s.add(403, "<Error><Code>AccessDenied</Code></Error>")
+        s.add(204, "")
+    }, |c: *S3Config| { c.partSize = 4 }, 3, |b: *Bucket, s: *Server| {
+        local w = openWriter(b, &String("k")).unwrap()
+        expectTrue(t, w.write("abcdefgh").isErr())
+        expectTrue(t, w.write("i").isErr())
+        expectTrue(t, w.finish().isErr())
+        expectTrue(t, w.abort().isOk())
+        expectTrue(t, s.requests.get(2).startsWith("DELETE /box/k?uploadId=u1"))
+    })
+}
+
+@entry fn main() -> i32 {
+    local s = Suite { }
+    suiteInit(&s)
+    test(&s, "keeps a connection for the next request", keepsAConnection)
+    test(&s, "sees that an idle connection was closed", seesAClosedConnection)
+    test(&s, "drops a connection that sent something unasked", dropsAConnectionThatSpoke)
+    test(&s, "honours Connection: close", honoursClose)
+    test(&s, "keeps a bounded number for a limited time", keepsOnlySome)
+    test(&s, "takes no body that was cut off", takesNoCutBody)
+    test(&s, "takes no body without a length over TCP", takesNoBodyWithoutALength)
+    test(&s, "fails when nothing listens", refusesAServerThatIsNotThere)
+    test(&s, "reads a body in pieces", readsInPieces)
+    test(&s, "closes a body that was not read", closesAnUnreadBody)
+    test(&s, "writes a body in pieces", writesInPieces)
+    return suiteRun(&s)
+}

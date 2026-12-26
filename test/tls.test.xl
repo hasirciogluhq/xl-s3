@@ -1,0 +1,180 @@
+// Over TLS, against a server on the loopback interface. Each test makes its own certificate with openssl.
+from "std" import String, Result, format, Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectFalse, expectEqStr
+from "std/os/process" import id, Command
+from "github.com/hasirciogluhq/xl-xls" import trustSetBundle
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
+from "github.com/hasirciogluhq/xl-fiber/net" import TlsStream, TlsListener, listenTls
+from "../src/index" import Bucket, S3Config
+from "fake" import settings, testKeys, text
+
+/// A self-signed certificate for `localhost` in a new directory. The directory is relative: the /tmp of Git Bash is another one
+/// than that of a Windows program, and MSYS_NO_PATHCONV keeps it from taking /CN for a path.
+fn certificate(t: *T, of: str) -> String {
+    local dir = format(".xlang/tls-{}-{}", id(), of)
+    local c = Command(String("sh"))
+    c.arg(String("-c"))
+    c.arg(String("mkdir -p \"$1\" && MSYS_NO_PATHCONV=1 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 -subj /CN=localhost -addext subjectAltName=DNS:localhost -keyout \"$1/key.pem\" -out \"$1/cert.pem\" >/dev/null 2>&1"))
+    c.arg(String("sh"))
+    c.arg(dir.clone())
+    expectTrue(t, c.start().isNone() && c.wait().success)
+    return dir
+}
+
+/// Reads one request without a body, answers it with `answer`, and ends the connection with or without the closing message.
+fn serveOnce(l: *TlsListener, answer: str, closing: bool, seen: *i64) {
+    local got = l.accept()
+    if got.isErr() { return }
+    local c = got.unwrap()
+    while true {
+        local line = c.readLine(10000)
+        if line.isErr() { return }
+        local next = line.unwrap()
+        if next.isNone() { return }
+        if next.unwrap().length() == 0 { break }
+    }
+    *seen += 1
+    c.write(String(answer))
+    if !closing { c.link.tcp.close() }
+}
+
+/// Reads one request with its body and answers `ok`; the value of `x-amz-content-sha256` goes into `hash`.
+fn takeUpload(l: *TlsListener, hash: *String) {
+    local got = l.accept()
+    if got.isErr() { return }
+    local c = got.unwrap()
+    local size: usize = 0
+    while true {
+        local line = c.readLine(10000)
+        if line.isErr() { return }
+        local next = line.unwrap()
+        if next.isNone() { return }
+        local head = next.unwrap()
+        if head.length() == 0 { break }
+        if head.startsWith("x-amz-content-sha256: ") { hash.append(&head.slice(22, head.length() - 22)) }
+        if head.startsWith("Content-Length: ") {
+            for b in head.asStr()[16..head.length()] { size = size * 10 + (b - b'0') as usize }
+        }
+    }
+    local body = String()
+    if c.readExact(&body, size).isErr() { return }
+    c.write(String("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"))
+}
+
+/// The hash that a `put` of "abc" announces over TLS, with and without `unsignedPayload`.
+fn announced(t: *T, dir: *String, unsigned: bool) -> String {
+    local ctx = FiberContext()
+    local l = listenTls(&ctx, String("127.0.0.1"), 0, format("{}/cert.pem", dir), format("{}/key.pem", dir)).unwrap()
+    local hash = String()
+    ctx.spawn(|| { takeUpload(&l, &hash) })
+    ctx.spawn(|| {
+        local config = settings(format("https://localhost:{}", l.port()))
+        config.attempts = 1
+        config.unsignedPayload = unsigned
+        local b = Bucket.open(&ctx, config, testKeys()).unwrap()
+        expectTrue(t, b.put(&String("k"), &String("abc")).isOk())
+        l.close()
+    })
+    ctx.run()
+    return hash
+}
+
+fn leavesABodyUnsignedOnlyWhenAsked(t: *T) {
+    local dir = certificate(t, "unsigned")
+    trustSetBundle(format("{}/cert.pem", &dir).cstr())
+    expectEqStr(t, announced(t, &dir, false).asStr(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    expectEqStr(t, announced(t, &dir, true).asStr(), "UNSIGNED-PAYLOAD")
+}
+
+/// What `get` says after a server with the certificate of `dir` gave `answer`.
+fn fetch(dir: *String, answer: str, closing: bool, seen: *i64) -> String {
+    local ctx = FiberContext()
+    local l = listenTls(&ctx, String("127.0.0.1"), 0, format("{}/cert.pem", dir), format("{}/key.pem", dir)).unwrap()
+    local said = String()
+    ctx.spawn(|| { serveOnce(&l, answer, closing, seen) })
+    ctx.spawn(|| {
+        local config = settings(format("https://localhost:{}", l.port()))
+        config.attempts = 1
+        local b = Bucket.open(&ctx, config, testKeys()).unwrap()
+        said = text(b.get(&String("k")))
+        l.close()
+    })
+    ctx.run()
+    return said
+}
+
+/// No request, and with it no signature, goes to a server whose certificate nothing trusted signed.
+fn refusesAnUntrustedServer(t: *T) {
+    local dir = certificate(t, "untrusted")
+    local seen: i64 = 0
+    expectEqStr(t, fetch(&dir, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na", true, &seen).asStr(),
+                "no answer: TLS handshake or certificate check failed")
+    expectEq(t, seen, 0)
+}
+
+fn readsOverTls(t: *T) {
+    local dir = certificate(t, "trusted")
+    trustSetBundle(format("{}/cert.pem", &dir).cstr())
+    local seen: i64 = 0
+    expectEqStr(t, fetch(&dir, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc", true, &seen).asStr(), "abc")
+    // Without a length the closing message is what says that nothing is missing.
+    expectEqStr(t, fetch(&dir, "HTTP/1.1 200 OK\r\n\r\nabc", true, &seen).asStr(), "abc")
+    expectEq(t, seen, 2)
+}
+
+/// Answers two requests on the one connection it accepts.
+fn serveTwice(l: *TlsListener) {
+    local got = l.accept()
+    if got.isErr() { return }
+    local c = got.unwrap()
+    for i in 0..2 {
+        while true {
+            local line = c.readLine(10000)
+            if line.isErr() { return }
+            local next = line.unwrap()
+            if next.isNone() { return }
+            if next.unwrap().length() == 0 { break }
+        }
+        c.write(String("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na"))
+    }
+}
+
+/// What a TLS server sends of its own after the handshake must not make an idle connection look used up.
+fn keepsATlsConnection(t: *T) {
+    local dir = certificate(t, "kept")
+    trustSetBundle(format("{}/cert.pem", &dir).cstr())
+    local ctx = FiberContext()
+    local l = listenTls(&ctx, String("127.0.0.1"), 0, format("{}/cert.pem", &dir), format("{}/key.pem", &dir)).unwrap()
+    ctx.spawn(|| { serveTwice(&l) })
+    ctx.spawn(|| {
+        local config = settings(format("https://localhost:{}", l.port()))
+        config.attempts = 1
+        config.connectMs = 2000
+        local b = Bucket.open(&ctx, config, testKeys()).unwrap()
+        expectEqStr(t, text(b.get(&String("k"))).asStr(), "a")
+        ctx.sleepFor(20)
+        expectEqStr(t, text(b.get(&String("k"))).asStr(), "a")
+        l.close()
+    })
+    ctx.run()
+}
+
+fn takesNoCutTlsBody(t: *T) {
+    local dir = certificate(t, "cut")
+    trustSetBundle(format("{}/cert.pem", &dir).cstr())
+    local seen: i64 = 0
+    expectEqStr(t, fetch(&dir, "HTTP/1.1 200 OK\r\n\r\nabc", false, &seen).asStr(), "no answer: the TLS connection was cut off")
+    expectEqStr(t, fetch(&dir, "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nabc", false, &seen).asStr(),
+                "no answer: the TLS connection was cut off")
+    expectEq(t, seen, 2)
+}
+
+@entry fn main() -> i32 {
+    local s = Suite { }
+    suiteInit(&s)
+    test(&s, "refuses an untrusted certificate", refusesAnUntrustedServer)
+    test(&s, "reads over TLS", readsOverTls)
+    test(&s, "keeps a TLS connection for the next request", keepsATlsConnection)
+    test(&s, "takes no body that was cut off", takesNoCutTlsBody)
+    test(&s, "leaves a body unsigned only when asked", leavesABodyUnsignedOnlyWhenAsked)
+    return suiteRun(&s)
+}

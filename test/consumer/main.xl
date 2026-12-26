@@ -1,0 +1,52 @@
+// A program that depends on xl-s3 as a user does: it imports only the package and builds every public operation. Without a service
+// it prints a presigned URL and reports that nothing listens.
+from "std" import String, Result, println
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
+from "github.com/hasirciogluhq/xl-s3" import Bucket, S3Config, s3Config, Credentials, S3Error, NetError, describe, ObjectInfo,
+                                            Page, ObjectReader, Upload, startUpload, ObjectWriter, openWriter
+
+fn say<V>(r: Result<V, S3Error>) -> String {
+    if r.isOk() { return String("ok") }
+    local e = r.unwrapErr()
+    return describe(&e)
+}
+
+fn use(b: *Bucket) {
+    local key = String("k")
+    local other = String("other")
+    local body = String("body")
+    println("put: {}", &say(b.put(&key, &body)))
+    println("put with a type: {}", &say(b.put(&key, &body, "text/plain")))
+    println("putIfAbsent: {}", &say(b.putIfAbsent(&key, &body)))
+    println("putIfMatch: {}", &say(b.putIfMatch(&key, &body, &other)))
+    println("get: {}", &say(b.get(&key)))
+    println("getRange: {}", &say(b.getRange(&key, 0, 2)))
+    println("read: {}", &say(b.read(&key)))
+    println("readRange: {}", &say(b.readRange(&key, 0, 2)))
+    println("head: {}", &say(b.head(&key)))
+    println("delete: {}", &say(b.delete(&key)))
+    println("copy: {}", &say(b.copy(&key, &other)))
+    println("listPage: {}", &say(b.listPage(&String(), &String(), 10)))
+    println("list: {}", &say(b.list(&String())))
+    println("presignPut: {}", &say(b.presignPut(&key, 60)))
+    println("startUpload: {}", &say(startUpload(b, &key)))
+    println("startUpload with a type: {}", &say(startUpload(b, &key, "text/plain")))
+    local writer = openWriter(b, &key).unwrap()
+    writer.write(&body).unwrap()
+    println("writer: {}", &say(writer.finish()))
+    println("presigned: {}", &b.presignGet(&key, 60).unwrap())
+    b.closeIdle()
+}
+
+@entry fn main() -> i32 {
+    local ctx = FiberContext()
+    ctx.spawn(|| {
+        local config = s3Config(String("http://127.0.0.1:9"), String("us-east-1"), String("box"))
+        config.pathStyle = true
+        config.attempts = 1
+        local b = Bucket.open(&ctx, config, Credentials(String("key"), String("secret"))).unwrap()
+        use(&b)
+    })
+    ctx.run()
+    return 0
+}

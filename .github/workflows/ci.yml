@@ -1,9 +1,10 @@
 name: ci
 
-# test/run.sh on Linux, with a local S3 service, and on Windows (https://hasirciogluhq.github.io/xlang-docs/compiler/ci/). Everything
-# reaches main through a pull request, so main is not tested again.
+# test/run.sh on Linux, with a local S3 service, and on Windows (https://hasirciogluhq.github.io/xlang-docs/compiler/ci/).
 
 on:
+  push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -12,7 +13,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   linux:

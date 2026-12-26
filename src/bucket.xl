@@ -1,15 +1,17 @@
-// The objects of one bucket: each operation is a signed request that is tried again when the server or the network fails.
-from "std" import String, Vec, Option, Result, Headers, Request, Response, Url, Xoshiro256, parseUrl, decimal, format, panic, assert
-from "std/auth/oauth" import pctEncode
-from "std/sys" import sysClockSeconds
+// The objects of one bucket: what each operation asks for and what its answer means.
+from "std" import String, Vec, Option, Result, format, assert
 from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
-from "github.com/hasirciogluhq/xl-fetch/client" import Client
-from "github.com/hasirciogluhq/xl-fetch/error" import FetchError
+from "github.com/hasirciogluhq/xl-http" import Headers
+from "auth/sigv4" import Credentials, Param, param, presign
+from "address" import parseAddress, isKey, isRegion, encodeKey
+from "checksum" import Checksum
+from "config" import S3Config
 from "error" import S3Error
-from "sign" import Credentials, sign, encodeKey
-from "xml" import element, textOf
+from "reader" import ObjectReader
+from "send" import Call, Answer, Sender, contentLength
+from "xml" import element, textOf, errorCode
 
-define MAX_DELAY_MS = 5000
+define MAX_EXPIRES = 604800         // seconds a presigned URL can be valid: 7 days
 
 /// What a listing or `head` tells about an object. `etag` has its quotes, as `putIfMatch` wants it.
 export class ObjectInfo {
@@ -32,53 +34,29 @@ export class Page {
     fn init(self) { self.more = false }
 }
 
-/// A response, and whether an earlier attempt may have been carried out without an answer.
-export class Reply {
-    response: Response
-    unclear: bool
-
-    fn init(self, response: Response, unclear: bool) {
-        self.response = response
-        self.unclear = unclear
-    }
-}
-
 /// One bucket. It belongs to the thread of its `FiberContext`, which must outlive it; any number of fibers may use it at once.
 export class Bucket {
-    ctx: *FiberContext
-    client: Client          // its limits hold for each attempt
-    keys: Credentials
-    region: String
-    base: Url               // scheme, host and port; `target` is the path before the key
-    attempts: i32           // for one operation, the first one included
-    delayMs: i64            // the most to wait after the first attempt; it doubles with each one, up to 5 s
-    random: Xoshiro256
-    now: fn() -> i64        // seconds since 1970
+    sender: Sender
 
-    /// `endpoint` is the address of the service, such as `https://s3.eu-central-1.amazonaws.com`. The bucket goes in front of the host,
-    /// or with `pathStyle` behind it. Panics when `endpoint` is not a URL.
-    fn init(self, ctx: *FiberContext, endpoint: *String, region: String, bucket: *String, keys: Credentials, pathStyle: bool) {
-        local url = parseUrl(endpoint)
-        if url.isErr() { panic("xl-s3: the endpoint is not an http:// or https:// URL") }
-        self.ctx = ctx
-        self.client = Client(ctx)
-        self.client.maxBody = 268435456
-        self.client.userAgent = String("xl-s3")
-        self.keys = keys
-        self.region = region
-        self.base = url.unwrap()
-        self.base.target = pathStyle ? format("/{}/", bucket) : String("/")
-        if !pathStyle { self.base.host = format("{}.{}", bucket, &self.base.host) }
-        self.attempts = 5
-        self.delayMs = 100
-        self.random = Xoshiro256()
-        self.now = sysClockSeconds
+    fn init(self, sender: Sender) { self.sender = sender }
+
+    /// Checks `config` and prepares the bucket. No request is made.
+    static fn open(ctx: *FiberContext, config: S3Config, keys: Credentials) -> Result<Bucket, S3Error> {
+        if !isRegion(&config.region) { return Result.Err(S3Error.Invalid(String("the region"))) }
+        local address = parseAddress(&config.endpoint, &config.bucket, config.pathStyle)?
+        return Result.Ok(Bucket(Sender(ctx, address, keys, config)))
     }
 
     /// Writes an object, over an old one with the same key. Its etag.
-    fn put(self, key: *String, body: *String) -> Result<String, S3Error> {
-        local reply = self.call("PUT", key, "", &Headers(), body)?
-        return Result.Ok(reply.response.header("ETag"))
+    fn put(self, key: *String, body: *String) -> Result<String, S3Error> { return self.put(key, body, "") }
+
+    /// `put` of an object with the content type `contentType`, such as "text/plain"; "" leaves it to the service.
+    fn put(self, key: *String, body: *String, contentType: str) -> Result<String, S3Error> {
+        local call = self.object("PUT", key)?
+        call.body = body
+        if contentType.len > 0 { call.headers.add("Content-Type", contentType) }
+        local answer = self.checked(&call)?
+        return Result.Ok(etagOf(&answer))
     }
 
     /// Writes an object only if none has the key, else `Precondition`: of several that try, one succeeds. Its etag.
@@ -95,65 +73,134 @@ export class Bucket {
     }
 
     fn putIf(self, key: *String, body: *String, field: str, value: str) -> Result<String, S3Error> {
-        local headers = Headers()
-        headers.add(field, value)
-        local reply = self.exchange("PUT", key, "", &headers, body)?
-        if reply.unclear && reply.response.status == 412 {
-            local present = self.call("GET", key, "", &Headers(), &String())?
-            if present.response.body.equals(body) { return Result.Ok(present.response.header("ETag")) }
+        local call = self.object("PUT", key)?
+        call.body = body
+        call.headers.add(field, value)
+        local answer = self.sender.send(&call)?
+        if answer.unclear && answer.status == 412 {
+            local check = self.object("GET", key)?
+            check.limit = body.length()
+            local present = self.checked(&check)
+            if present.isErr() {
+                local e = present.unwrapErr()
+                switch e {
+                    case S3Error.TooLarge { return Result.Err(S3Error.Precondition) }
+                    default { return Result.Err(e) }
+                }
+            }
+            local found = present.unwrap()
+            if found.body.equals(body) { return Result.Ok(etagOf(&found)) }
             return Result.Err(S3Error.Precondition)
         }
-        if !reply.response.ok() { return Result.Err(failureOf(&reply.response)) }
-        return Result.Ok(reply.response.header("ETag"))
+        if !answer.ok() { return Result.Err(failureOf(&answer)) }
+        return Result.Ok(etagOf(&answer))
     }
 
-    /// The content of an object.
+    /// The content of an object of at most `config.maxObject` bytes, checked against its checksum when the service has one. A larger
+    /// one is read with `read`.
     fn get(self, key: *String) -> Result<String, S3Error> {
-        local reply = self.call("GET", key, "", &Headers(), &String())?
-        return Result.Ok(reply.response.body.clone())
+        local call = self.object("GET", key)?
+        call.limit = self.sender.config.maxObject
+        call.headers.add("x-amz-checksum-mode", "ENABLED")
+        local body = String()
+        call.into = &body
+        local answer = self.checked(&call)?
+        local checksum = Checksum()
+        checksum.expect(&answer.headers)
+        checksum.update(body.asStr())
+        if !checksum.matches() { return Result.Err(S3Error.Checksum) }
+        return Result.Ok(body)
     }
 
     /// Up to `n` bytes from `offset` on; fewer, down to none, where the object ends.
     fn getRange(self, key: *String, offset: u64, n: usize) -> Result<String, S3Error> {
         if n == 0 { return Result.Ok(String()) }
-        local headers = Headers()
-        headers.add("Range", &format("bytes={}-{}", offset, offset + n as u64 - 1))
-        local reply = self.exchange("GET", key, "", &headers, &String())?
-        local r = &reply.response
-        if r.status == 416 { return Result.Ok(String()) }
-        if !r.ok() { return Result.Err(failureOf(r)) }
+        local call = self.object("GET", key)?
+        call.limit = self.sender.config.maxObject
+        call.headers.add("Range", &rangeOf(offset, n))
+        local answer = self.sender.send(&call)?
+        if answer.status == 416 { return Result.Ok(String()) }
+        if !answer.ok() { return Result.Err(failureOf(&answer)) }
         // A server may answer with the whole object (RFC 9110 section 14.2).
-        if r.status == 206 { return Result.Ok(r.body.clone()) }
-        if offset >= r.body.length() as u64 { return Result.Ok(String()) }
-        local left = r.body.length() - offset as usize
-        return Result.Ok(r.body.slice(offset as usize, left < n ? left : n))
+        local from_: usize = 0
+        if answer.status != 206 {
+            if offset >= answer.body.length() as u64 { return Result.Ok(String()) }
+            from_ = offset as usize
+        }
+        local left = answer.body.length() - from_
+        return Result.Ok(answer.body.slice(from_, left < n ? left : n))
+    }
+
+    /// Opens an object to read it piece by piece.
+    fn read(self, key: *String) -> Result<ObjectReader, S3Error> {
+        local call = self.object("GET", key)?
+        call.headers.add("x-amz-checksum-mode", "ENABLED")
+        return self.stream(&call, true)
+    }
+
+    /// Opens up to `n` bytes from `offset` on to read them piece by piece. `Protocol` when the server answers with the whole object,
+    /// `Refused` with 416 when `offset` is behind the end.
+    fn readRange(self, key: *String, offset: u64, n: u64) -> Result<ObjectReader, S3Error> {
+        if n == 0 { return Result.Err(S3Error.Invalid(String("an empty range"))) }
+        local call = self.object("GET", key)?
+        call.headers.add("Range", &rangeOf(offset, n as usize))
+        return self.stream(&call, false)
+    }
+
+    fn stream(self, call: *Call, whole: bool) -> Result<ObjectReader, S3Error> {
+        call.stream = true
+        local answer = self.checked(call)?
+        if !whole && answer.status != 206 { return Result.Err(S3Error.Protocol) }
+        local checksum = Checksum()
+        if whole { checksum.expect(&answer.headers) }
+        local reader = ObjectReader(self.sender.pool, answer.conn, checksum, etagOf(&answer), contentLength(&answer.headers))
+        answer.conn = nil
+        return Result.Ok(reader)
     }
 
     /// Size and etag of an object.
     fn head(self, key: *String) -> Result<ObjectInfo, S3Error> {
-        local reply = self.call("HEAD", key, "", &Headers(), &String())?
-        local size = decimal(&reply.response.header("Content-Length"))
-        if size < 0 { return Result.Err(S3Error.Protocol) }
-        return Result.Ok(ObjectInfo(key.clone(), size as u64, reply.response.header("ETag")))
+        local call = self.object("HEAD", key)?
+        local answer = self.checked(&call)?
+        local size = answer.headers.get("Content-Length")
+        if size.isNone() || contentLength(&answer.headers) == 0 && !size.unwrap().equals("0") { return Result.Err(S3Error.Protocol) }
+        return Result.Ok(ObjectInfo(key.clone(), contentLength(&answer.headers), etagOf(&answer)))
     }
 
     /// Removes an object. One that does not exist is no failure.
     fn delete(self, key: *String) -> Result<bool, S3Error> {
-        local reply = self.exchange("DELETE", key, "", &Headers(), &String())?
-        if reply.response.ok() { return Result.Ok(true) }
-        local e = failureOf(&reply.response)
+        local call = self.object("DELETE", key)?
+        local answer = self.sender.send(&call)?
+        if answer.ok() { return Result.Ok(true) }
+        local e = failureOf(&answer)
         switch e {
             case S3Error.NotFound { return Result.Ok(true) }
             default { return Result.Err(e) }
         }
     }
 
+    /// Copies an object of at most 5 GiB to another key of this bucket, on the service. The etag of the copy.
+    fn copy(self, source: *String, target: *String) -> Result<String, S3Error> {
+        if !isKey(source) { return Result.Err(S3Error.Invalid(String("the source key"))) }
+        local call = self.object("PUT", target)?
+        local from_ = format("/{}/{}", &self.sender.config.bucket, &encodeKey(source))
+        call.headers.add("x-amz-copy-source", &from_)
+        call.errorInOk = true
+        local answer = self.checked(&call)?
+        // S3 can start a 200 before it knows the outcome, and put a failure into the body.
+        if !answer.body.contains("<CopyObjectResult") { return Result.Err(failureOf(&answer)) }
+        return Result.Ok(textOf(&answer.body, "ETag"))
+    }
+
     /// Up to `limit` objects, at most 1000, whose keys start with `prefix` and come behind `after` ("" for the start).
     fn listPage(self, prefix: *String, after: *String, limit: i32) -> Result<Page, S3Error> {
-        local query = format("list-type=2&max-keys={}&prefix={}", limit, &pctEncode(prefix.asStr()))
-        if after.length() > 0 { query.append(&format("&start-after={}", &pctEncode(after.asStr()))) }
-        local reply = self.call("GET", &String(), query.asStr(), &Headers(), &String())?
-        return parsePage(&reply.response.body)
+        local call = Call("GET", String())
+        call.params.push(param("list-type", "2"))
+        call.params.push(param("max-keys", format("{}", limit).asStr()))
+        call.params.push(param("prefix", prefix.asStr()))
+        if after.length() > 0 { call.params.push(param("start-after", after.asStr())) }
+        local answer = self.checked(&call)?
+        return parsePage(&answer.body)
     }
 
     /// All objects whose keys start with `prefix`.
@@ -166,88 +213,73 @@ export class Bucket {
             if more && page.objects.length() == 0 { return Result.Err(S3Error.Protocol) }
             for o in page.objects { all.push(ObjectInfo(o.key.clone(), o.size, o.etag.clone())) }
             if !more { return Result.Ok(all) }
-            after = all.get(all.length() - 1).key.clone()
+            local next = all.get(all.length() - 1).key.clone()
+            // A server that starts over would be asked without end.
+            if next.equals(&after) { return Result.Err(S3Error.Protocol) }
+            after = next
         }
     }
 
-    /// `exchange` for operations where every status but 2xx is a failure.
-    fn call(self, method: str, key: *String, query: str, headers: *Headers, body: *String) -> Result<Reply, S3Error> {
-        local reply = self.exchange(method, key, query, headers, body)?
-        if !reply.response.ok() { return Result.Err(failureOf(&reply.response)) }
-        return Result.Ok(reply)
+    /// A URL with which anybody can read `key` for `seconds` (1 to 604800), without the keys of the account.
+    fn presignGet(self, key: *String, seconds: i64) -> Result<String, S3Error> { return self.presigned("GET", key, seconds) }
+
+    /// A URL with which anybody can write `key` for `seconds` (1 to 604800).
+    fn presignPut(self, key: *String, seconds: i64) -> Result<String, S3Error> { return self.presigned("PUT", key, seconds) }
+
+    fn presigned(self, method: str, key: *String, seconds: i64) -> Result<String, S3Error> {
+        if !isKey(key) { return Result.Err(S3Error.Invalid(String("the key"))) }
+        if seconds < 1 || seconds > MAX_EXPIRES { return Result.Err(S3Error.Invalid(String("the time the URL is valid"))) }
+        local path = self.sender.address.path(key)
+        // The content is not known when the URL is made.
+        local query = presign(method, &self.sender.address.authority, &path, &Vec<Param>(), &Headers(), &String("UNSIGNED-PAYLOAD"),
+                              &self.sender.keys, &self.sender.config.region, "s3", self.sender.now(), seconds)
+        return Result.Ok(format("{}{}?{}", &self.sender.address.origin(), &path, &query))
     }
 
-    /// Sends a signed request until it has an answer that a new attempt would not change. `query` holds encoded pairs in the order of
-    /// their names.
-    fn exchange(self, method: str, key: *String, query: str, headers: *Headers, body: *String) -> Result<Reply, S3Error> {
-        local path = self.base.target.clone()
-        path.append(&encodeKey(key))
-        local url = self.base.origin()
-        url.append(&path)
-        if query.len > 0 { url.append(&format("?{}", query)) }
-        local req = Request(method, &url)
-        for h in headers.items { req.headers.add(h.name.asStr(), &h.value) }
-        req.body = body.clone()
+    /// Closes the connections that wait for a next request.
+    fn closeIdle(self) { self.sender.pool.clear() }
 
-        local unclear = false
-        local attempt = 1
-        while true {
-            // Signed for each attempt: a signature is only good for some minutes.
-            req.headers.remove("Authorization")
-            sign(&req.headers, method, &self.base.authority(), &path, &String(query), body, &self.keys, &self.region, self.now())
-            local r = self.client.send(&req)
-            local last = attempt >= self.attempts
-            if r.isErr() {
-                local cause = r.unwrapErr()
-                if last || !isPassing(cause) { return Result.Err(S3Error.Unreachable(cause)) }
-                if cause != FetchError.Connect && cause != FetchError.Dns { unclear = true }
-            } else {
-                local response = r.unwrap()
-                if last || !isBusy(&response) { return Result.Ok(Reply(response, unclear)) }
-                if response.status >= 500 { unclear = true }
-            }
-            if !self.ctx.sleepFor(self.delay(attempt)) { return Result.Err(S3Error.Unreachable(FetchError.Cancelled)) }
-            attempt++
-        }
+    /// A call for the object `key`, refused when the key is not one.
+    fn object(self, method: str, key: *String) -> Result<Call, S3Error> {
+        if !isKey(key) { return Result.Err(S3Error.Invalid(String("the key"))) }
+        return Result.Ok(Call(method, key.clone()))
     }
 
-    /// How long to wait after attempt `n`: a random time under a limit that doubles, so that many clients do not come back at once.
-    fn delay(self, n: i32) -> i64 {
-        local limit = self.delayMs
-        for i in 1..n { if limit < MAX_DELAY_MS { limit *= 2 } }
-        return self.random.between(limit / 2, limit < MAX_DELAY_MS ? limit : MAX_DELAY_MS)
+    /// `send` for operations where every status but 2xx is a failure.
+    fn checked(self, call: *Call) -> Result<Answer, S3Error> {
+        local answer = self.sender.send(call)?
+        if !answer.ok() { return Result.Err(failureOf(&answer)) }
+        return Result.Ok(answer)
     }
 }
 
-/// Whether a request that failed so may succeed a moment later.
-fn isPassing(e: FetchError) -> bool {
-    switch e {
-        case FetchError.Dns, FetchError.Connect, FetchError.TimedOut, FetchError.Io { return true }
-        case FetchError.Url, FetchError.Request, FetchError.Tls, FetchError.Cancelled, FetchError.Protocol, FetchError.TooLarge {
-            return false
-        }
-    }
+fn etagOf(answer: *Answer) -> String { return answer.headers.get("ETag").unwrapOr(String()) }
+
+/// The value of `Range` for `n` bytes from `offset` on, to the end when that is past the largest number.
+fn rangeOf(offset: u64, n: usize) -> String {
+    local past = n as u64 - 1
+    if offset > 18446744073709551615 - past { return format("bytes={}-", offset) }
+    return format("bytes={}-{}", offset, offset + past)
 }
 
-/// Whether the server asks to come back later.
-fn isBusy(r: *Response) -> bool {
-    switch r.status {
-        case 408, 429, 500, 502, 503, 504 { return true }
-        case 409 {
-            local code = textOf(&r.body, "Code")
-            return code.equals("ConditionalRequestConflict") || code.equals("OperationAborted")
-        }
-        default { return false }
-    }
+@test fn aRangeNamesItsFirstAndLastByte() {
+    assert!(rangeOf(0, 1).equals("bytes=0-0") && rangeOf(2, 2).equals("bytes=2-3"))
+    assert!(rangeOf(18446744073709551614, 5).equals("bytes=18446744073709551614-"))
 }
 
-/// The failure that a response without a 2xx status stands for. The answer to a HEAD has no code in it.
-export fn failureOf(r: *Response) -> S3Error {
-    local code = textOf(&r.body, "Code")
-    if r.status == 404 && (code.length() == 0 || code.equals("NoSuchKey")) { return S3Error.NotFound }
-    if r.status == 412 { return S3Error.Precondition }
-    if r.status == 401 || r.status == 403 { return S3Error.Denied(code) }
-    return S3Error.Refused(format("{} {}", r.status, &code))
+/// The failure that an answer without a 2xx status stands for. The answer to a HEAD has no code in it.
+export fn failureOf(answer: *Answer) -> S3Error {
+    local status = answer.status
+    local code = errorCode(&answer.body)
+    local region = answer.headers.get("x-amz-bucket-region").unwrapOr(String())
+    if status == 301 || status == 307 || code.equals("PermanentRedirect") || code.equals("TemporaryRedirect")
+        || code.equals("AuthorizationHeaderMalformed") && region.length() > 0 {
+        return S3Error.Redirect(isRegion(&region) ? region : String())
+    }
+    if status == 404 && (code.length() == 0 || code.equals("NoSuchKey")) { return S3Error.NotFound }
+    if status == 412 { return S3Error.Precondition }
+    if status == 401 || status == 403 { return S3Error.Denied(code) }
+    return S3Error.Refused(format("{} {}", status as u32, &code))
 }
 
 /// A ListBucketResult.
@@ -259,7 +291,7 @@ fn parsePage(xml: *String) -> Result<Page, S3Error> {
         local found = element(xml, "Contents", at)
         if found.isNone() { break }
         local (entry, next) = found.unwrap()
-        local size = decimal(&textOf(&entry, "Size"))
+        local size = decimalOf(&textOf(&entry, "Size"))
         local key = textOf(&entry, "Key")
         if size < 0 || key.length() == 0 { return Result.Err(S3Error.Protocol) }
         page.objects.push(ObjectInfo(key, size as u64, textOf(&entry, "ETag")))
@@ -269,6 +301,17 @@ fn parsePage(xml: *String) -> Result<Page, S3Error> {
     return Result.Ok(page)
 }
 
+/// The value of up to 18 digits, -1 for anything else.
+fn decimalOf(text: *String) -> i64 {
+    if text.length() == 0 || text.length() > 18 { return -1 }
+    local value: i64 = 0
+    for b in text.asStr() {
+        if b < b'0' || b > b'9' { return -1 }
+        value = value * 10 + (b - b'0') as i64
+    }
+    return value
+}
+
 @test fn aPageHoldsItsObjects() {
     local xml = String("<ListBucketResult xmlns=\"x\"><IsTruncated>true</IsTruncated><Contents><Key>a&amp;b</Key><ETag>&quot;e1&quot;</ETag><Size>3</Size></Contents><Contents><Key>c</Key><ETag>e2</ETag><Size>0</Size></Contents></ListBucketResult>")
     local page = parsePage(&xml).unwrap()
@@ -276,4 +319,9 @@ fn parsePage(xml: *String) -> Result<Page, S3Error> {
     assert!(page.objects.get(0).key.equals("a&b") && page.objects.get(0).etag.equals("\"e1\"") && page.objects.get(0).size == 3)
     assert!(!parsePage(&String("<ListBucketResult></ListBucketResult>")).unwrap().more)
     assert!(parsePage(&String("<html>")).isErr())
+}
+
+@test fn onlyDigitsAreASize() {
+    assert!(decimalOf(&String("0")) == 0 && decimalOf(&String("123")) == 123)
+    for bad in ["", "-1", "1.0", "99999999999999999999"] { assert!(decimalOf(&String(*bad)) == -1) }
 }

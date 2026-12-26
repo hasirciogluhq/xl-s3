@@ -1,6 +1,6 @@
-// Why an operation on a bucket failed, after all its attempts.
+// Why an operation on a bucket failed, after all its attempts. No text of it holds a key, a token or a signature.
 from "std" import String, format
-from "github.com/hasirciogluhq/xl-fetch/error" import FetchError, describe as describeFetch
+from "transport/stream" import NetError, describeNet
 
 export enum S3Error {
     /// No object with this key.
@@ -10,11 +10,20 @@ export enum S3Error {
     /// The keys or their rights do not allow it; with the code of the server, such as `SignatureDoesNotMatch`.
     Denied(String)
     /// No complete response came.
-    Unreachable(FetchError)
+    Unreachable(NetError)
     /// Any other answer: the HTTP status and the code of the server, such as `404 NoSuchBucket`.
     Refused(String)
+    /// The service sent the request elsewhere, which this client does not follow; with the region of the bucket when the answer
+    /// names it, else empty.
+    Redirect(String)
     /// The answer is not what S3 sends.
     Protocol
+    /// The object or the answer is over its limit.
+    TooLarge
+    /// The content does not have the checksum that the service holds for it.
+    Checksum
+    /// The request was not sent: the endpoint, the bucket, the key or a value of it is not allowed. The text says which.
+    Invalid(String)
 }
 
 export fn describe(e: *S3Error) -> String {
@@ -22,8 +31,15 @@ export fn describe(e: *S3Error) -> String {
         case S3Error.NotFound { return String("no such object") }
         case S3Error.Precondition { return String("the object exists or was changed") }
         case S3Error.Denied(code) { return format("access denied: {}", &code) }
-        case S3Error.Unreachable(cause) { return format("no answer: {}", &describeFetch(cause)) }
+        case S3Error.Unreachable(cause) { return format("no answer: {}", &describeNet(cause)) }
         case S3Error.Refused(code) { return format("refused: {}", &code) }
+        case S3Error.Redirect(region) {
+            if region.length() == 0 { return String("redirected to another endpoint") }
+            return format("redirected: the bucket is in region {}", &region)
+        }
         case S3Error.Protocol { return String("the answer is not valid") }
+        case S3Error.TooLarge { return String("the answer is over its limit") }
+        case S3Error.Checksum { return String("the content does not match its checksum") }
+        case S3Error.Invalid(what) { return format("not sent: {}", &what) }
     }
 }

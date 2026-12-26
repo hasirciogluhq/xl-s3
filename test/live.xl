@@ -3,8 +3,9 @@
 // own and removes that at the end.
 from "std" import String, Vec, Result, format, println, Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectEqStr, randomU64
 from "std/os" import env
+from "std/os/process" import Command
 from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext, Task
-from "../src/index" import Bucket, Credentials, S3Error, describe, startUpload
+from "../src/index" import Bucket, Credentials, S3Config, s3Config, S3Error, describe, startUpload, openWriter
 
 fn setting(name: str) -> String { return env.get(&String(name)).unwrapOr(String()) }
 
@@ -13,8 +14,9 @@ fn with<F>(t: *T, body: F) {
     local ctx = FiberContext()
     ctx.spawn(|| {
         local keys = Credentials(setting("S3_ACCESS_KEY_ID"), setting("S3_SECRET_ACCESS_KEY"))
-        local b = Bucket(&ctx, &setting("S3_ENDPOINT"), setting("S3_REGION"), &setting("S3_BUCKET"), keys,
-                         setting("S3_PATH_STYLE").equals("1"))
+        local config = s3Config(setting("S3_ENDPOINT"), setting("S3_REGION"), setting("S3_BUCKET"))
+        config.pathStyle = setting("S3_PATH_STYLE").equals("1")
+        local b = Bucket.open(&ctx, config, keys).unwrap()
         local prefix = format("xl-s3-test/{:016x}/", randomU64())
         body(&b, &prefix)
         for o in b.list(&prefix).unwrap() { b.delete(&o.key).unwrap() }
@@ -73,7 +75,7 @@ fn conditions(t: *T) {
             local (won, at) = (&wins, format("{}race-{}", prefix, round))
             local k = &at
             for i in 0..10 {
-                tasks.push(b.ctx.spawn(move || { if b.putIfAbsent(k, &format("writer {}", i)).isOk() { *won += 1 } }))
+                tasks.push(b.sender.ctx.spawn(move || { if b.putIfAbsent(k, &format("writer {}", i)).isOk() { *won += 1 } }))
             }
             for task in tasks { task.join() }
             expectEq(t, wins, 1)
@@ -119,6 +121,66 @@ fn parts(t: *T) {
     })
 }
 
+/// A large object is written and read piece by piece.
+fn streams(t: *T) {
+    with(t, |b: *Bucket, prefix: *String| {
+        local key = format("{}stream", prefix)
+        local w = openWriter(b, &key).unwrap()
+        local piece = String(1000000 as usize, b'q')
+        for i in 0..12 { w.write(&piece).unwrap() }
+        expectTrue(t, w.finish().isOk())
+        local r = b.read(&key).unwrap()
+        expectEq(t, r.length as i64, 12000000)
+        local buffer = String()
+        local total: i64 = 0
+        local same = true
+        while true {
+            buffer.clear()
+            local got = r.read(&buffer, 65536)
+            if got.isErr() {
+                expectTrue(t, false)
+                break
+            }
+            if got.unwrap() == 0 { break }
+            for c in buffer.asStr() { if c != b'q' { same = false } }
+            total += buffer.length() as i64
+        }
+        expectTrue(t, same)
+        expectEq(t, total, 12000000)
+    })
+}
+
+/// A copy on the service, a content type, and URLs that need no keys (read with curl).
+fn copiesAndPresigns(t: *T) {
+    with(t, |b: *Bucket, prefix: *String| {
+        local source = format("{}a b+c/ü", prefix)
+        local target = format("{}copy", prefix)
+        b.put(&source, &String("copied content"), "text/plain").unwrap()
+        expectTrue(t, text(b.copy(&source, &target)).startsWith("\""))
+        expectEqStr(t, text(b.get(&target)).asStr(), "copied content")
+        expectEqStr(t, text(b.copy(&format("{}missing", prefix), &target)).asStr(), "no such object")
+        local get = b.presignGet(&source, 60).unwrap()
+        expectEqStr(t, curl("GET", &get, "").asStr(), "copied content")
+        local put = format("{}by-url", prefix)
+        local url = b.presignPut(&put, 60).unwrap()
+        expectEqStr(t, curl("PUT", &url, "sent by URL").asStr(), "")
+        expectEqStr(t, text(b.get(&put)).asStr(), "sent by URL")
+    })
+}
+
+/// The body that curl gets for `method` at `url`, or "curl failed".
+fn curl(method: str, url: *String, body: str) -> String {
+    local c = Command(String("curl"))
+    for a in ["-s", "-f", "--noproxy", "*", "-X", method] { c.arg(String(*a)) }
+    if body.len > 0 {
+        c.arg(String("--data-binary"))
+        c.arg(String(body))
+    }
+    c.arg(url.clone())
+    if c.output().isSome() || !c.status.success { return String("curl failed") }
+    return c.outText.clone()
+}
+
 @entry fn main() -> i32 {
     if setting("S3_ENDPOINT").length() == 0 {
         println("S3_ENDPOINT is not set")
@@ -130,5 +192,7 @@ fn parts(t: *T) {
     test(&s, "keeps the conditions of a write", conditions)
     test(&s, "lists in pages", listing)
     test(&s, "uploads in parts", parts)
+    test(&s, "streams a large object", streams)
+    test(&s, "copies, and presigns URLs", copiesAndPresigns)
     return suiteRun(&s)
 }

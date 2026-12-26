@@ -10,11 +10,19 @@ An S3 client on xl-fiber for the xlang programming language.
 
 ## Layout
 
-- `src/sign.xl` signs, `src/xml.xl` reads the answers, `src/bucket.xl` holds the operations and the rules for repeating,
-  `src/upload.xl` the uploads in parts.
-- A rule for repeating needs a case in `test/faults.test.xl`, where the server plays a script.
-- Import the modules of xl-fiber and xl-fetch directly (`.../xl-fiber/runtime`), not their index: generic closures through the index
-  do not compile.
+Dependencies only go down this list; `src/index.xl` is the facade.
+
+- `src/bucket.xl` the operations, `src/upload.xl` uploads in parts, `src/reader.xl` bodies read piece by piece.
+- `src/send.xl` one request: signing, the connection, the attempts.
+- `src/transport/` a socket as the byte stream of xl-http (`stream.xl`) and the pool of connections (`pool.xl`).
+- Pure rules: `src/auth/sigv4.xl`, `src/address.xl`, `src/retry.xl`, `src/checksum.xl`, `src/xml.xl`, `src/config.xl`, `src/error.xl`.
+- A rule for repeating needs a case in `test/faults.test.xl`, where the server plays a script (`test/fake.xl`).
+- A defence needs a test and a row in `docs/security.md`.
+- Import the modules of xl-fiber directly (`.../xl-fiber/runtime`), not its index: generic closures through the index do not
+  compile.
+- Helpers of inline tests do not stand under `#if test`: the test build of `test/*.test.xl` compiles the `@test` functions
+  without them.
+- Nothing from `std/http`, `std/tls`, `std/cloud` or `std/auth/sigv4`; from std only the percent-encoding and the hashes.
 
 ## Development
 

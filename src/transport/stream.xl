@@ -1,0 +1,179 @@
+// One socket to a server, over TCP or TLS, as the byte stream that xl-http reads and writes. Every wait has a limit of its own and
+// the limit of the operation it belongs to. It moves bytes and knows nothing of HTTP or S3.
+from "std" import String, Result, assert
+from "std/sys" import sysRead, sysWouldBlock
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext, nowMs
+from "github.com/hasirciogluhq/xl-fiber/fiber" import ERR_TIMED_OUT, ERR_CANCELLED
+from "github.com/hasirciogluhq/xl-fiber/net" import TcpStream, TlsStream, connectTcp, connectTls
+from "github.com/hasirciogluhq/xl-fiber/net" import ERR_NOT_FOUND, ERR_ADDRESS, ERR_TLS, ERR_CERT, ERR_TRUNCATED
+from "github.com/hasirciogluhq/xl-http" import ByteStream
+
+define TCP_PIECE = 262144       // the most one write gives to the socket, so that the idle limit means "no progress"
+define TLS_PIECE = 65536        // the most one write copies for the TLS layer
+
+/// Why the bytes did not get through.
+export enum NetError {
+    /// The host name has no address.
+    Dns
+    /// No connection to the server.
+    Connect
+    /// The TLS handshake failed, or the certificate is not trusted.
+    Tls
+    /// A time limit ran out.
+    TimedOut
+    /// The fiber was cancelled.
+    Cancelled
+    /// The connection ended or failed before the answer was complete.
+    Io
+    /// A TLS connection ended without its closing message: the data may have been cut off.
+    Truncated
+}
+
+export fn describeNet(e: NetError) -> String {
+    switch e {
+        case NetError.Dns { return String("the host name has no address") }
+        case NetError.Connect { return String("could not connect") }
+        case NetError.Tls { return String("TLS handshake or certificate check failed") }
+        case NetError.TimedOut { return String("timed out") }
+        case NetError.Cancelled { return String("cancelled") }
+        case NetError.Io { return String("the connection ended early") }
+        case NetError.Truncated { return String("the TLS connection was cut off") }
+    }
+}
+
+/// The failure behind a code of xl-fiber from sending or receiving.
+export fn streamError(code: i32) -> NetError {
+    switch code {
+        case ERR_TIMED_OUT { return NetError.TimedOut }
+        case ERR_CANCELLED { return NetError.Cancelled }
+        case ERR_TRUNCATED { return NetError.Truncated }
+        default { return NetError.Io }
+    }
+}
+
+fn connectError(code: i32) -> NetError {
+    switch code {
+        case ERR_NOT_FOUND, ERR_ADDRESS { return NetError.Dns }
+        case ERR_TLS, ERR_CERT { return NetError.Tls }
+        case ERR_TIMED_OUT { return NetError.TimedOut }
+        case ERR_CANCELLED { return NetError.Cancelled }
+        default { return NetError.Connect }
+    }
+}
+
+/// How long the next wait may take: `idleMs`, but never past `deadline`. 0 for either means no limit; the result is 0 for no
+/// limit and below 0 when the deadline has passed.
+fn budget(idleMs: i64, deadline: i64, now: i64) -> i64 {
+    if deadline == 0 { return idleMs }
+    local left = deadline - now
+    if left <= 0 { return -1 }
+    return idleMs == 0 || left < idleMs ? left : idleMs
+}
+
+@test fn aWaitStaysWithinBothLimits() {
+    assert!(budget(30, 0, 1000) == 30 && budget(0, 0, 1000) == 0)
+    assert!(budget(30, 1010, 1000) == 10 && budget(30, 2000, 1000) == 30 && budget(0, 1010, 1000) == 10)
+    assert!(budget(30, 1000, 1000) < 0)
+}
+
+export class NetStream {
+    ctx: *FiberContext
+    tcp: *TcpStream         // one of the two is set
+    tls: *TlsStream
+    idleMs: i64             // for each read and write; 0 is no limit
+    deadline: i64           // on the clock of `nowMs`; 0 is none
+    scratch: String         // the piece that the TLS layer is given: it takes a String, not a view
+
+    fn init(self, ctx: *FiberContext, tcp: *TcpStream, tls: *TlsStream) {
+        self.ctx = ctx
+        self.tcp = tcp
+        self.tls = tls
+        self.idleMs = 0
+        self.deadline = 0
+        self.scratch = String()
+    }
+
+    fn drop(self) {
+        if self.tcp != nil { delete self.tcp }
+        if self.tls != nil { delete self.tls }
+    }
+
+    /// Whether an idle connection is still open and silent. The end of the stream, or bytes that nobody asked for, mean that it
+    /// cannot be used again. It does not wait.
+    fn isQuiet(self) -> bool {
+        if self.tls != nil && self.tls.buffered() > 0 { return false }
+        local socket: *TcpStream = self.tls != nil ? &self.tls.link.tcp : self.tcp
+        if !socket.isOpen() || socket.buffered() > 0 { return false }
+        local byte: [u8; 1] = [0; 1]
+        local r = sysRead(socket.sock.fd, &byte[0], 1)
+        return r < 0 && sysWouldBlock(r as i64)
+    }
+
+    /// Appends at least one and at most `max` bytes; 0 at the end of the stream.
+    fn receive(self, into: *String, max: usize) -> Result<usize, i32> {
+        if self.tls != nil { return self.tls.read(into, max) }
+        return self.tcp.read(into, max)
+    }
+
+    fn give(self, data: str) -> Result<usize, i32> {
+        if self.tls != nil {
+            local n = data.len < TLS_PIECE ? data.len : TLS_PIECE as usize
+            self.scratch.clear()
+            self.scratch.append(data[0..n])
+            return self.tls.write(&self.scratch)
+        }
+        local n = data.len < TCP_PIECE ? data.len : TCP_PIECE as usize
+        local sent = self.ctx.write(self.tcp.sock.fd, data.ptr, n)
+        if sent < 0 { return Result.Err(sent as i32) }
+        return Result.Ok(sent as usize)
+    }
+}
+
+impl ByteStream for NetStream {
+    fn read(self, into: *String, max: usize) -> Result<usize, i32> {
+        local ms = budget(self.idleMs, self.deadline, nowMs())
+        if ms < 0 { return Result.Err(ERR_TIMED_OUT) }
+        if ms == 0 { return self.receive(into, max) }
+        local answer: Result<usize, i32> = Result.Err(ERR_TIMED_OUT)
+        self.ctx.timeout(ms, || { answer = self.receive(into, max) })
+        return answer
+    }
+
+    fn write(self, data: str) -> Result<usize, i32> {
+        local ms = budget(self.idleMs, self.deadline, nowMs())
+        if ms < 0 { return Result.Err(ERR_TIMED_OUT) }
+        if ms == 0 { return self.give(data) }
+        local answer: Result<usize, i32> = Result.Err(ERR_TIMED_OUT)
+        self.ctx.timeout(ms, || { answer = self.give(data) })
+        return answer
+    }
+}
+
+/// Connects to `host`, over TLS with a checked certificate when `tls` is set, within `ms` milliseconds (0: no limit of its own).
+export fn openStream(ctx: *FiberContext, host: *String, port: u16, tls: bool, ms: i64) -> Result<*NetStream, NetError> {
+    local code: i32 = 0
+    local plain: *TcpStream = nil
+    local secure: *TlsStream = nil
+    local connect = || {
+        if tls {
+            local r = connectTls(ctx, host.clone(), port)
+            if r.isErr() {
+                code = r.unwrapErr()
+                return
+            }
+            secure = new TlsStream(nil)
+            *secure = r.unwrap()
+            return
+        }
+        local r = connectTcp(ctx, host.clone(), port)
+        if r.isErr() {
+            code = r.unwrapErr()
+            return
+        }
+        plain = new TcpStream(ctx, -1)
+        *plain = r.unwrap()
+    }
+    if ms > 0 { ctx.timeout(ms, connect) } else { connect() }
+    if plain == nil && secure == nil { return Result.Err(connectError(code != 0 ? code : ERR_TIMED_OUT)) }
+    return Result.Ok(new NetStream(ctx, plain, secure))
+}

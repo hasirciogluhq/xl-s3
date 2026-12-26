@@ -1,0 +1,132 @@
+// Where a bucket is: the endpoint in path style or virtual-host style, and the path of a key. Everything that comes from the
+// caller and ends up in a host name or a path is checked here.
+from "std" import String, Result, format, parseIp, assert
+from "std/auth/oauth" import pctEncode
+from "github.com/hasirciogluhq/xl-http" import Url
+from "error" import S3Error
+
+export class Address {
+    https: bool
+    host: String            // to connect to
+    port: u16
+    authority: String       // the `Host` field
+    base: String            // the path before the key: "/bucket/" in path style, else "/"
+
+    fn init(self, https: bool, host: String, port: u16, authority: String, base: String) {
+        self.https = https
+        self.host = host
+        self.port = port
+        self.authority = authority
+        self.base = base
+    }
+
+    /// The encoded path of `key`, or of the bucket itself for "".
+    fn path(self, key: *String) -> String {
+        local out = self.base.clone()
+        out.append(&encodeKey(key))
+        return out
+    }
+
+    /// `scheme://authority`.
+    fn origin(self) -> String { return format("{}://{}", self.https ? "https" : "http", &self.authority) }
+}
+
+/// Lower case letters, digits and `-`; with `loose` also upper case letters, `_` and `.`.
+fn isName(text: *String, loose: bool) -> bool {
+    if text.length() == 0 || text.length() > 255 { return false }
+    for b in text.asStr() {
+        if b >= b'a' && b <= b'z' || b >= b'0' && b <= b'9' || b == b'-' || b == b'.' { continue }
+        if loose && (b >= b'A' && b <= b'Z' || b == b'_') { continue }
+        return false
+    }
+    return !text.equals(".") && !text.equals("..")
+}
+
+/// A region goes into the scope of the signature and into messages: a host label and nothing else.
+export fn isRegion(region: *String) -> bool { return isName(region, false) && !region.contains(".") }
+
+/// A key that can be asked for. An empty one would address the bucket, and `.` or `..` between slashes are removed by many
+/// servers and proxies, which would address another object or another bucket.
+export fn isKey(key: *String) -> bool {
+    if key.length() == 0 { return false }
+    for segment in key.split("/") {
+        if segment.equals(".") || segment.equals("..") { return false }
+    }
+    return true
+}
+
+/// An object key as a URL path: percent-encoded, with its slashes.
+export fn encodeKey(key: *String) -> String {
+    local out = String()
+    local start: usize = 0
+    local text = key.asStr()
+    for i in 0..text.len + 1 {
+        if i < text.len && text[i] != b'/' { continue }
+        out.append(&pctEncode(text[start..i]))
+        if i < text.len { out.append("/") }
+        start = i + 1
+    }
+    return out
+}
+
+/// The address of `bucket` at `endpoint`, such as `https://s3.eu-central-1.amazonaws.com`. The bucket goes in front of the host,
+/// or with `pathStyle` behind it.
+export fn parseAddress(endpoint: *String, bucket: *String, pathStyle: bool) -> Result<Address, S3Error> {
+    local parsed = Url.parse(endpoint)
+    if parsed.isErr() { return Result.Err(S3Error.Invalid(String("the endpoint is not an http:// or https:// URL"))) }
+    local url = parsed.unwrap()
+    if !url.target.equals("/") { return Result.Err(S3Error.Invalid(String("the endpoint has a path or a query"))) }
+    if !isName(bucket, pathStyle) { return Result.Err(S3Error.Invalid(String("the bucket name"))) }
+    local base = pathStyle ? format("/{}/", bucket) : String("/")
+    if !pathStyle {
+        if parseIp(&url.host).isSome() {
+            return Result.Err(S3Error.Invalid(String("an IP address as endpoint needs the path style")))
+        }
+        url.host = format("{}.{}", bucket, &url.host)
+    }
+    return Result.Ok(Address(url.https, url.host.clone(), url.port, url.authority(), base))
+}
+
+@test fn aKeyKeepsItsSlashes() {
+    assert!(encodeKey(&String("a b/ü+/x~y.z")).equals("a%20b/%C3%BC%2B/x~y.z"))
+    assert!(encodeKey(&String("/a//")).equals("/a//"))
+    assert!(encodeKey(&String("")).equals(""))
+}
+
+@test fn aKeyCannotBecomeAQueryOrAHeader() {
+    assert!(encodeKey(&String("x?policy&acl#f")).equals("x%3Fpolicy%26acl%23f"))
+    assert!(encodeKey(&String("a\r\nHost: evil")).equals("a%0D%0AHost%3A%20evil"))
+    assert!(encodeKey(&String("%2e%2e/x")).equals("%252e%252e/x"))
+}
+
+@test fn dotSegmentsAndEmptyKeysAreRefused() {
+    for bad in ["", ".", "..", "a/../b", "../other/k", "a/.", "a/./b"] { assert!(!isKey(&String(*bad))) }
+    for good in ["a", "/a", "a/", "...", "a..b/c", ".hidden", "..a"] { assert!(isKey(&String(*good))) }
+}
+
+@test fn theBucketGoesInFrontOfTheHostOrBehindIt() {
+    local endpoint = String("https://S3.Example.com")
+    local virtual_ = parseAddress(&endpoint, &String("my-box"), false).unwrap()
+    assert!(virtual_.host.equals("my-box.s3.example.com") && virtual_.authority.equals("my-box.s3.example.com"))
+    assert!(virtual_.https && virtual_.port == 443 && virtual_.path(&String("a/b")).equals("/a/b"))
+    local path = parseAddress(&String("http://127.0.0.1:9000/"), &String("My_Box"), true).unwrap()
+    assert!(path.authority.equals("127.0.0.1:9000") && path.path(&String("k")).equals("/My_Box/k"))
+    assert!(path.path(&String()).equals("/My_Box/") && path.origin().equals("http://127.0.0.1:9000"))
+    local six = parseAddress(&String("http://[::1]:9000"), &String("box"), true).unwrap()
+    assert!(six.host.equals("::1") && six.authority.equals("[::1]:9000"))
+}
+
+@test fn aNameThatChangesTheHostIsRefused() {
+    local endpoint = String("https://s3.example.com")
+    for bad in ["", "evil.com/", "a@evil.com", "a#", "a?x", "a:1", "a b", "a\r\n", "..", "."] {
+        assert!(parseAddress(&endpoint, &String(*bad), false).isErr())
+        assert!(parseAddress(&endpoint, &String(*bad), true).isErr())
+    }
+    assert!(parseAddress(&endpoint, &String("Upper"), false).isErr())
+    assert!(parseAddress(&String("http://127.0.0.1"), &String("box"), false).isErr())
+    for bad in ["ftp://x", "example.com", "https://x/path", "https://x/?a"] {
+        assert!(parseAddress(&String(*bad), &String("box"), true).isErr())
+    }
+    for bad in ["", "a.b", "x/y", "evil.com#", "eu\r\n", "EU"] { assert!(!isRegion(&String(*bad))) }
+    assert!(isRegion(&String("eu-central-1")) && isRegion(&String("auto")))
+}

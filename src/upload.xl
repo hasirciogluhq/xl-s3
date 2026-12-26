@@ -1,9 +1,13 @@
 // An object that is written in parts (multipart upload), for content that is too large for one request or not all there yet.
-from "std" import String, Vec, Result, Headers, format
-from "std/auth/oauth" import pctEncode
-from "error" import S3Error
+// `Upload` sends the parts the caller cuts; `ObjectWriter` cuts them from whatever is written to it.
+from "std" import String, Vec, Result, format
+from "auth/sigv4" import param
 from "bucket" import Bucket, failureOf
-from "xml" import textOf
+from "error" import S3Error
+from "send" import Call
+from "xml" import textOf, escape
+
+define MAX_PARTS = 10000
 
 /// An upload that was started. Every part but the last needs at least 5 MiB. The object appears with `finish`; without `finish` or
 /// `abort` the parts stay in the bucket and cost money, so give the bucket a rule that removes unfinished uploads.
@@ -21,11 +25,14 @@ export class Upload {
         self.size = 0
     }
 
-    /// Sends the next part.
+    /// Sends the next part. A part that failed can be sent again.
     fn add(self, part: *String) -> Result<bool, S3Error> {
-        local query = format("partNumber={}&uploadId={}", self.etags.length() + 1, &pctEncode(self.id.asStr()))
-        local reply = self.bucket.call("PUT", &self.key, query.asStr(), &Headers(), part)?
-        self.etags.push(reply.response.header("ETag"))
+        if self.etags.length() == MAX_PARTS { return Result.Err(S3Error.TooLarge) }
+        local call = self.call("PUT")
+        call.params.push(param("partNumber", format("{}", self.etags.length() + 1).asStr()))
+        call.body = part
+        local answer = self.bucket.checked(&call)?
+        self.etags.push(answer.headers.get("ETag").unwrapOr(String()))
         self.size += part.length() as u64
         return Result.Ok(true)
     }
@@ -34,35 +41,135 @@ export class Upload {
     fn finish(self) -> Result<String, S3Error> {
         local body = String("<CompleteMultipartUpload>")
         for etag, i in self.etags {
-            body.append(&format("<Part><PartNumber>{}</PartNumber><ETag>{}</ETag></Part>", i + 1, etag))
+            body.append(&format("<Part><PartNumber>{}</PartNumber><ETag>{}</ETag></Part>", i + 1, &escape(etag)))
         }
         body.append("</CompleteMultipartUpload>")
-        local reply = self.bucket.exchange("POST", &self.key, self.query().asStr(), &Headers(), &body)?
-        local r = &reply.response
+        local call = self.call("POST")
+        call.body = &body
+        call.errorInOk = true
+        local answer = self.bucket.sender.send(&call)?
         // The upload is gone after a finish whose answer was lost. Then the object is there.
-        if reply.unclear && r.status == 404 {
+        if answer.unclear && answer.status == 404 {
             local present = self.bucket.head(&self.key)?
             local parts = format("-{}\"", self.etags.length())
             if present.size == self.size && present.etag.endsWith(parts.asStr()) { return Result.Ok(present.etag.clone()) }
         }
         // S3 can start a 200 before it knows the outcome, and put a failure into the body.
-        if !r.ok() || !r.body.contains("<CompleteMultipartUploadResult") { return Result.Err(failureOf(r)) }
-        return Result.Ok(textOf(&r.body, "ETag"))
+        if !answer.ok() || !answer.body.contains("<CompleteMultipartUploadResult") { return Result.Err(failureOf(&answer)) }
+        return Result.Ok(textOf(&answer.body, "ETag"))
     }
 
     /// Drops the parts.
     fn abort(self) -> Result<bool, S3Error> {
-        self.bucket.call("DELETE", &self.key, self.query().asStr(), &Headers(), &String())?
-        return Result.Ok(true)
+        local call = self.call("DELETE")
+        local answer = self.bucket.sender.send(&call)?
+        // Gone after an attempt whose answer was lost: that one removed it.
+        if answer.ok() || answer.unclear && answer.status == 404 { return Result.Ok(true) }
+        return Result.Err(failureOf(&answer))
     }
 
-    fn query(self) -> String { return format("uploadId={}", &pctEncode(self.id.asStr())) }
+    /// A request about this upload.
+    fn call(self, method: str) -> Call {
+        local call = Call(method, self.key.clone())
+        call.params.push(param("uploadId", self.id.asStr()))
+        return call
+    }
 }
 
 /// Starts an upload to `key`. The bucket must outlive it.
-export fn startUpload(bucket: *Bucket, key: *String) -> Result<Upload, S3Error> {
-    local reply = bucket.call("POST", key, "uploads=", &Headers(), &String())?
-    local id = textOf(&reply.response.body, "UploadId")
+export fn startUpload(bucket: *Bucket, key: *String) -> Result<Upload, S3Error> { return startUpload(bucket, key, "") }
+
+/// `startUpload` of an object with the content type `contentType`.
+export fn startUpload(bucket: *Bucket, key: *String, contentType: str) -> Result<Upload, S3Error> {
+    local call = bucket.object("POST", key)?
+    call.params.push(param("uploads", ""))
+    if contentType.len > 0 { call.headers.add("Content-Type", contentType) }
+    // Each time the server gets this it starts another upload.
+    call.once = true
+    local answer = bucket.checked(&call)?
+    local id = textOf(&answer.body, "UploadId")
     if id.length() == 0 { return Result.Err(S3Error.Protocol) }
     return Result.Ok(Upload(bucket, key.clone(), id))
+}
+
+/// An object that is written as its content comes: it holds one part (`config.partSize`) in memory. A content of at most one part
+/// is written with a single `put`. Without `finish` the object does not appear; `abort` removes what was sent.
+export class ObjectWriter {
+    bucket: *Bucket
+    key: String
+    buffer: String
+    partSize: usize
+    upload: *Upload         // nil while everything fits in one part
+    failed: bool
+
+    fn init(self, bucket: *Bucket, key: String, partSize: usize) {
+        self.bucket = bucket
+        self.key = key
+        self.buffer = String()
+        self.partSize = partSize
+        self.upload = nil
+        self.failed = false
+    }
+
+    fn drop(self) {
+        if self.upload != nil { delete self.upload }
+    }
+
+    fn write(self, data: *String) -> Result<bool, S3Error> { return self.write(data.asStr()) }
+
+    /// Adds `data`, and sends the parts that are full. After a failure the writer can only be aborted.
+    fn write(self, data: str) -> Result<bool, S3Error> {
+        if self.failed { return Result.Err(S3Error.Invalid(String("the writer failed before"))) }
+        local done: usize = 0
+        while done < data.len {
+            // A full part goes out when more follows, so that a content of exactly one part is a single `put`.
+            if self.buffer.length() == self.partSize {
+                local sent = self.sendPart()
+                if sent.isErr() {
+                    self.failed = true
+                    return sent
+                }
+            }
+            local room = self.partSize - self.buffer.length()
+            local n = data.len - done < room ? data.len - done : room
+            self.buffer.reserve(self.partSize)
+            self.buffer.append(data[done..done + n])
+            done += n
+        }
+        return Result.Ok(true)
+    }
+
+    fn sendPart(self) -> Result<bool, S3Error> {
+        if self.upload == nil {
+            local started = startUpload(self.bucket, &self.key)?
+            self.upload = new Upload(self.bucket, String(), String())
+            *self.upload = started
+        }
+        self.upload.add(&self.buffer)?
+        self.buffer.clear()
+        return Result.Ok(true)
+    }
+
+    /// Writes what is left and makes the object. Its etag.
+    fn finish(self) -> Result<String, S3Error> {
+        if self.failed { return Result.Err(S3Error.Invalid(String("the writer failed before"))) }
+        if self.upload == nil { return self.bucket.put(&self.key, &self.buffer) }
+        if self.buffer.length() > 0 { self.sendPart()? }
+        return self.upload.finish()
+    }
+
+    /// Drops what was written and sent.
+    fn abort(self) -> Result<bool, S3Error> {
+        self.buffer.clear()
+        self.failed = true
+        if self.upload == nil { return Result.Ok(true) }
+        return self.upload.abort()
+    }
+}
+
+/// A writer to `key`. The bucket must outlive it.
+export fn openWriter(bucket: *Bucket, key: *String) -> Result<ObjectWriter, S3Error> {
+    local call = bucket.object("PUT", key)?
+    if bucket.sender.config.partSize == 0 { return Result.Err(S3Error.Invalid(String("the part size"))) }
+    return Result.Ok(ObjectWriter(bucket, call.key.clone(), bucket.sender.config.partSize))
 }

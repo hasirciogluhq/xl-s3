@@ -1,0 +1,83 @@
+// Upload and download throughput, and the rate of small requests (reads and writes), against a local S3 service. The same environment as test/live.xl.
+//
+//   xl build bench/throughput.xl -O3 -o /tmp/bench && S3_ENDPOINT=http://127.0.0.1:9000 ... /tmp/bench
+from "std" import String, Vec, format, println, randomU64
+from "std/os" import env
+from "std/sys" import sysClockNanos
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
+from "../src/index" import Bucket, Credentials, s3Config
+
+define SIZE = 33554432          // bytes of the large object
+define ROUNDS = 7
+define SMALL = 500              // requests of 1 KiB in a round
+
+fn setting(name: str) -> String { return env.get(&String(name)).unwrapOr(String()) }
+
+/// The times of the rounds, sorted.
+fn sorted(times: *Vec<i64>) -> Vec<i64> {
+    local out = Vec<i64>()
+    for t in times {
+        local at = out.length()
+        while at > 0 && *out.get(at - 1) > *t { at-- }
+        out.insert(at, *t)
+    }
+    return out
+}
+
+fn megabytes(nanos: i64) -> i64 { return SIZE as i64 * 1000 / (nanos / 1000 + 1) / 1000 * 1000 / 1048 }
+
+fn report(name: str, times: *Vec<i64>) {
+    local s = sorted(times)
+    println("{}: median {} MB/s, best {}, worst {}", name, megabytes(*s.get(s.length() / 2)), megabytes(*s.get(0)),
+            megabytes(*s.get(s.length() - 1)))
+}
+
+fn run(b: *Bucket) {
+    local body = String(SIZE as usize, b'x')
+    local key = format("bench/{:016x}", randomU64())
+    local small = format("{}-small", &key)
+    local puts = Vec<i64>()
+    local gets = Vec<i64>()
+    local many = Vec<i64>()
+    local written = Vec<i64>()
+    local tiny = String(1024 as usize, b'y')
+    b.put(&small, &tiny).unwrap()
+    for i in 0..ROUNDS {
+        local start = sysClockNanos()
+        b.put(&key, &body).unwrap()
+        local middle = sysClockNanos()
+        local got = b.get(&key).unwrap()
+        local end = sysClockNanos()
+        if got.length() != body.length() { panic("the object came back short") }
+        puts.push(middle - start)
+        gets.push(end - middle)
+        start = sysClockNanos()
+        for j in 0..SMALL { b.get(&small).unwrap() }
+        many.push(sysClockNanos() - start)
+        // A head and a body go out one after the other: here a delayed acknowledgement would show.
+        start = sysClockNanos()
+        for j in 0..SMALL { b.put(&small, &tiny).unwrap() }
+        written.push(sysClockNanos() - start)
+    }
+    b.delete(&key).unwrap()
+    b.delete(&small).unwrap()
+    report("put 32 MiB", &puts)
+    report("get 32 MiB", &gets)
+    local s = sorted(&many)
+    println("get 1 KiB: median {} requests/s", SMALL as i64 * 1000000000 / *s.get(s.length() / 2))
+    local w = sorted(&written)
+    println("put 1 KiB: median {} requests/s", SMALL as i64 * 1000000000 / *w.get(w.length() / 2))
+}
+
+@entry fn main() -> i32 {
+    local ctx = FiberContext()
+    ctx.spawn(|| {
+        local keys = Credentials(setting("S3_ACCESS_KEY_ID"), setting("S3_SECRET_ACCESS_KEY"))
+        local config = s3Config(setting("S3_ENDPOINT"), setting("S3_REGION"), setting("S3_BUCKET"))
+        config.pathStyle = true
+        local b = Bucket.open(&ctx, config, keys).unwrap()
+        run(&b)
+    })
+    ctx.run()
+    return 0
+}

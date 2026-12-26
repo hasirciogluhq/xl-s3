@@ -1,0 +1,134 @@
+// Every operation against a real S3 service. The environment names the bucket, which must exist: S3_ENDPOINT, S3_REGION, S3_BUCKET,
+// S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY, and S3_PATH_STYLE=1 when the bucket belongs behind the host. It writes under a prefix of its
+// own and removes that at the end.
+from "std" import String, Vec, Result, format, println, Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectEqStr, randomU64
+from "std/os" import env
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext, Task
+from "../src/index" import Bucket, Credentials, S3Error, describe, startUpload
+
+fn setting(name: str) -> String { return env.get(&String(name)).unwrapOr(String()) }
+
+/// Runs `body` with the bucket and a prefix that nobody else uses, then removes what is left under it.
+fn with<F>(t: *T, body: F) {
+    local ctx = FiberContext()
+    ctx.spawn(|| {
+        local keys = Credentials(setting("S3_ACCESS_KEY_ID"), setting("S3_SECRET_ACCESS_KEY"))
+        local b = Bucket(&ctx, &setting("S3_ENDPOINT"), setting("S3_REGION"), &setting("S3_BUCKET"), keys,
+                         setting("S3_PATH_STYLE").equals("1"))
+        local prefix = format("xl-s3-test/{:016x}/", randomU64())
+        body(&b, &prefix)
+        for o in b.list(&prefix).unwrap() { b.delete(&o.key).unwrap() }
+        expectEq(t, b.list(&prefix).unwrap().length() as i64, 0)
+    })
+    ctx.run()
+}
+
+/// The value, or the text of the failure.
+fn text(r: Result<String, S3Error>) -> String {
+    switch r {
+        case Result.Ok(v) { return v.clone() }
+        case Result.Err(e) { return describe(&e) }
+    }
+}
+
+fn objects(t: *T) {
+    with(t, |b: *Bucket, prefix: *String| {
+        for name in ["plain", "a b+c&d=e/ü~'(x)*!", "none"] {
+            local key = format("{}{}", prefix, *name)
+            local body = name.len == 4 ? String() : String("0123456789")
+            local etag = text(b.put(&key, &body))
+            expectTrue(t, etag.startsWith("\""))
+            expectEqStr(t, text(b.get(&key)).asStr(), body.asStr())
+            local info = b.head(&key).unwrap()
+            expectEq(t, info.size as i64, body.length() as i64)
+            expectEqStr(t, info.etag.asStr(), etag.asStr())
+            expectEqStr(t, b.list(&key).unwrap().get(0).key.asStr(), key.asStr())
+        }
+        local key = format("{}plain", prefix)
+        expectEqStr(t, text(b.getRange(&key, 3, 4)).asStr(), "3456")
+        expectEqStr(t, text(b.getRange(&key, 8, 9)).asStr(), "89")
+        expectEqStr(t, text(b.getRange(&key, 10, 1)).asStr(), "")
+        b.delete(&key).unwrap()
+        b.delete(&key).unwrap()
+        expectEqStr(t, text(b.get(&key)).asStr(), "no such object")
+        expectTrue(t, b.head(&key).isErr())
+    })
+}
+
+fn conditions(t: *T) {
+    with(t, |b: *Bucket, prefix: *String| {
+        local key = format("{}commit", prefix)
+        local first = text(b.putIfAbsent(&key, &String("one")))
+        expectTrue(t, first.startsWith("\""))
+        expectEqStr(t, text(b.putIfAbsent(&key, &String("two"))).asStr(), "the object exists or was changed")
+        local second = text(b.putIfMatch(&key, &String("three"), &first))
+        expectTrue(t, second.startsWith("\""))
+        expectEqStr(t, text(b.putIfMatch(&key, &String("four"), &first)).asStr(), "the object exists or was changed")
+        expectEqStr(t, text(b.get(&key)).asStr(), "three")
+
+        // Of many that create one key at once exactly one wins.
+        for round in 0..5 {
+            local wins = 0
+            local tasks = Vec<Task>()
+            local (won, at) = (&wins, format("{}race-{}", prefix, round))
+            local k = &at
+            for i in 0..10 {
+                tasks.push(b.ctx.spawn(move || { if b.putIfAbsent(k, &format("writer {}", i)).isOk() { *won += 1 } }))
+            }
+            for task in tasks { task.join() }
+            expectEq(t, wins, 1)
+        }
+    })
+}
+
+fn listing(t: *T) {
+    with(t, |b: *Bucket, prefix: *String| {
+        for i in 0..7 { b.put(&format("{}{}", prefix, i), &String("x")).unwrap() }
+        local after = String()
+        local seen = String()
+        local pages = 0
+        while true {
+            local page = b.listPage(prefix, &after, 3).unwrap()
+            pages++
+            for o in page.objects {
+                seen.push(o.key.at(o.key.length() - 1))
+                after = o.key.clone()
+            }
+            if !page.more { break }
+        }
+        expectEqStr(t, seen.asStr(), "0123456")
+        expectEq(t, pages, 3)
+    })
+}
+
+fn parts(t: *T) {
+    with(t, |b: *Bucket, prefix: *String| {
+        local key = format("{}large", prefix)
+        local up = startUpload(b, &key).unwrap()
+        up.add(&String(5242880 as usize, b'a')).unwrap()
+        up.add(&String("the end")).unwrap()
+        expectTrue(t, b.head(&key).isErr())
+        up.finish().unwrap()
+        expectEq(t, b.head(&key).unwrap().size as i64, 5242887)
+        expectEqStr(t, text(b.getRange(&key, 5242878, 100)).asStr(), "aathe end")
+
+        local dropped = startUpload(b, &format("{}dropped", prefix)).unwrap()
+        dropped.add(&String("x")).unwrap()
+        dropped.abort().unwrap()
+        expectTrue(t, dropped.finish().isErr())
+    })
+}
+
+@entry fn main() -> i32 {
+    if setting("S3_ENDPOINT").length() == 0 {
+        println("S3_ENDPOINT is not set")
+        return 2
+    }
+    local s = Suite { }
+    suiteInit(&s)
+    test(&s, "writes, reads and removes objects", objects)
+    test(&s, "keeps the conditions of a write", conditions)
+    test(&s, "lists in pages", listing)
+    test(&s, "uploads in parts", parts)
+    return suiteRun(&s)
+}

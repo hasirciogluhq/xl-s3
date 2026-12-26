@@ -1,0 +1,182 @@
+// The rules for repeating, against a server that plays a script: one answer for each request, in order. "" ends the connection
+// without an answer, as when it is lost.
+from "std" import String, Vec, Result, format, Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectEqStr
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
+from "github.com/hasirciogluhq/xl-fiber/net" import TcpStream, TcpListener, listenTcp
+from "../src/index" import Bucket, Credentials, S3Error, describe, startUpload
+
+class Server {
+    listener: TcpListener
+    answers: Vec<String>
+    requests: Vec<String>       // "METHOD target", in order
+
+    fn init(self, ctx: *FiberContext) { self.listener = listenTcp(ctx, String("127.0.0.1"), 0).unwrap() }
+
+    fn add(self, status: i32, body: str) { self.addWith(status, "X-None: 1", body) }
+
+    fn addWith(self, status: i32, field: str, body: str) {
+        self.answers.push(format("HTTP/1.1 {} X\r\n{}\r\nContent-Length: {}\r\n\r\n{}", status, field, body.len, body))
+    }
+
+    fn lose(self) { self.answers.push(String()) }
+
+    fn serve(self) {
+        while true {
+            local got = self.listener.accept()
+            if got.isErr() { return }
+            local c = got.unwrap()
+            while self.answer(&c) { }
+        }
+    }
+
+    fn answer(self, c: *TcpStream) -> bool {
+        local size: usize = 0
+        local first = String()
+        while true {
+            local got = c.readLine(10000)
+            if got.isErr() { return false }
+            local line = got.unwrap()
+            if line.isNone() { return false }
+            local text = line.unwrap()
+            if text.length() == 0 { break }
+            if first.length() == 0 { first = text.slice(0, text.length() - 9) }
+            if text.startsWith("Content-Length: ") {
+                for b in text.asStr()[16..text.length()] { size = size * 10 + (b - b'0') as usize }
+            }
+        }
+        local body = String()
+        if c.readExact(&body, size).isErr() { return false }
+        self.requests.push(first)
+        local at = self.requests.length() - 1
+        if at >= self.answers.length() || self.answers.get(at).length() == 0 { return false }
+        return c.write(self.answers.get(at)).isOk()
+    }
+}
+
+/// Runs `body` with a bucket at a server that `fill` gave its script, and checks how many requests came.
+fn play<A, F>(t: *T, fill: A, requests: i64, body: F) {
+    local ctx = FiberContext()
+    local s = Server(&ctx)
+    fill(&s)
+    ctx.spawn(|| { s.serve() })
+    ctx.spawn(|| {
+        local keys = Credentials(String("key"), String("secret"))
+        local b = Bucket(&ctx, &format("http://127.0.0.1:{}", s.listener.port()), String("us-east-1"), &String("box"), keys, true)
+        b.delayMs = 2
+        body(&b)
+        s.listener.close()
+    })
+    ctx.run()
+    expectEq(t, s.requests.length() as i64, requests)
+}
+
+/// The value, or the text of the failure.
+fn text(r: Result<String, S3Error>) -> String {
+    switch r {
+        case Result.Ok(v) { return v.clone() }
+        case Result.Err(e) { return describe(&e) }
+    }
+}
+
+define DENIED = "<Error><Code>SignatureDoesNotMatch</Code></Error>"
+define EXISTS = "<Error><Code>PreconditionFailed</Code></Error>"
+define CONFLICT = "<Error><Code>ConditionalRequestConflict</Code></Error>"
+
+fn busy(t: *T) {
+    play(t, |s: *Server| {
+        s.add(503, "<Error><Code>SlowDown</Code></Error>")
+        s.lose()
+        s.addWith(200, "ETag: \"e\"", "")
+    }, 3, |b: *Bucket| { expectEqStr(t, text(b.put(&String("k"), &String("v"))).asStr(), "\"e\"") })
+}
+
+fn givesUp(t: *T) {
+    play(t, |s: *Server| { for i in 0..9 { s.add(500, "<Error><Code>InternalError</Code></Error>") } }, 5, |b: *Bucket| {
+        expectEqStr(t, text(b.get(&String("k"))).asStr(), "refused: 500 InternalError")
+    })
+    play(t, |s: *Server| { }, 3, |b: *Bucket| {
+        b.attempts = 3
+        expectEqStr(t, text(b.put(&String("k"), &String("v"))).asStr(), "no answer: the connection ended early")
+    })
+}
+
+fn finalAnswers(t: *T) {
+    play(t, |s: *Server| {
+        s.add(403, DENIED)
+        s.add(404, "<Error><Code>NoSuchKey</Code></Error>")
+        s.add(404, "<Error><Code>NoSuchBucket</Code></Error>")
+        s.add(412, EXISTS)
+    }, 4, |b: *Bucket| {
+        local k = String("k")
+        expectEqStr(t, text(b.get(&k)).asStr(), "access denied: SignatureDoesNotMatch")
+        expectEqStr(t, text(b.get(&k)).asStr(), "no such object")
+        expectEqStr(t, text(b.get(&k)).asStr(), "refused: 404 NoSuchBucket")
+        expectEqStr(t, text(b.putIfAbsent(&k, &k)).asStr(), "the object exists or was changed")
+    })
+}
+
+/// The first write was done and only its answer was lost: the refusal of the second is not a refusal of the caller.
+fn lostAnswers(t: *T) {
+    play(t, |s: *Server| {
+        s.lose()
+        s.add(412, EXISTS)
+        s.addWith(200, "ETag: \"mine\"", "mine")
+    }, 3, |b: *Bucket| { expectEqStr(t, text(b.putIfAbsent(&String("k"), &String("mine"))).asStr(), "\"mine\"") })
+    play(t, |s: *Server| {
+        s.lose()
+        s.add(412, EXISTS)
+        s.add(200, "theirs")
+    }, 3, |b: *Bucket| {
+        expectEqStr(t, text(b.putIfAbsent(&String("k"), &String("mine"))).asStr(), "the object exists or was changed")
+    })
+    play(t, |s: *Server| {
+        s.add(409, CONFLICT)
+        s.addWith(200, "ETag: \"e\"", "")
+    }, 2, |b: *Bucket| { expectEqStr(t, text(b.putIfMatch(&String("k"), &String("v"), &String("\"d\""))).asStr(), "\"e\"") })
+}
+
+fn ranges(t: *T) {
+    play(t, |s: *Server| {
+        s.add(206, "cd")
+        s.add(200, "abcdef")
+        s.add(200, "abc")
+        s.add(416, "<Error><Code>InvalidRange</Code></Error>")
+    }, 4, |b: *Bucket| {
+        local k = String("k")
+        expectEqStr(t, text(b.getRange(&k, 2, 2)).asStr(), "cd")
+        expectEqStr(t, text(b.getRange(&k, 2, 2)).asStr(), "cd")
+        expectEqStr(t, text(b.getRange(&k, 7, 2)).asStr(), "")
+        expectEqStr(t, text(b.getRange(&k, 7, 2)).asStr(), "")
+        expectEqStr(t, text(b.getRange(&k, 7, 0)).asStr(), "")
+    })
+}
+
+define STARTED = "<InitiateMultipartUploadResult><UploadId>u/1</UploadId></InitiateMultipartUploadResult>"
+
+fn uploads(t: *T) {
+    play(t, |s: *Server| {
+        s.add(200, STARTED)
+        s.addWith(200, "ETag: \"p1\"", "")
+        s.add(200, "<Error><Code>InternalError</Code></Error>")
+        s.lose()
+        s.add(404, "<Error><Code>NoSuchUpload</Code></Error>")
+        s.answers.push(String("HTTP/1.1 200 OK\r\nETag: \"abc-1\"\r\nContent-Length: 4\r\n\r\n"))       // for the HEAD
+    }, 6, |b: *Bucket| {
+        local up = startUpload(b, &String("k")).unwrap()
+        up.add(&String("part")).unwrap()
+        expectEqStr(t, text(up.finish()).asStr(), "refused: 200 InternalError")
+        expectEqStr(t, text(up.finish()).asStr(), "\"abc-1\"")
+    })
+}
+
+@entry fn main() -> i32 {
+    local s = Suite { }
+    suiteInit(&s)
+    test(&s, "tries again when the server is busy or the answer is lost", busy)
+    test(&s, "gives up after the last attempt", givesUp)
+    test(&s, "does not repeat a final answer", finalAnswers)
+    test(&s, "knows its own conditional write again", lostAnswers)
+    test(&s, "reads ranges, also from a server without them", ranges)
+    test(&s, "finishes an upload", uploads)
+    return suiteRun(&s)
+}

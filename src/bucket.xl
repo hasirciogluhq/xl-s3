@@ -1,0 +1,279 @@
+// The objects of one bucket: each operation is a signed request that is tried again when the server or the network fails.
+from "std" import String, Vec, Option, Result, Headers, Request, Response, Url, Xoshiro256, parseUrl, decimal, format, panic, assert
+from "std/auth/oauth" import pctEncode
+from "std/sys" import sysClockSeconds
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
+from "github.com/hasirciogluhq/xl-fetch/client" import Client
+from "github.com/hasirciogluhq/xl-fetch/error" import FetchError
+from "error" import S3Error
+from "sign" import Credentials, sign, encodeKey
+from "xml" import element, textOf
+
+define MAX_DELAY_MS = 5000
+
+/// What a listing or `head` tells about an object. `etag` has its quotes, as `putIfMatch` wants it.
+export class ObjectInfo {
+    key: String
+    size: u64
+    etag: String
+
+    fn init(self, key: String, size: u64, etag: String) {
+        self.key = key
+        self.size = size
+        self.etag = etag
+    }
+}
+
+/// A part of a listing, in the order of the keys. When `more` is set, the next part comes after the last key.
+export class Page {
+    objects: Vec<ObjectInfo>
+    more: bool
+
+    fn init(self) { self.more = false }
+}
+
+/// A response, and whether an earlier attempt may have been carried out without an answer.
+export class Reply {
+    response: Response
+    unclear: bool
+
+    fn init(self, response: Response, unclear: bool) {
+        self.response = response
+        self.unclear = unclear
+    }
+}
+
+/// One bucket. It belongs to the thread of its `FiberContext`, which must outlive it; any number of fibers may use it at once.
+export class Bucket {
+    ctx: *FiberContext
+    client: Client          // its limits hold for each attempt
+    keys: Credentials
+    region: String
+    base: Url               // scheme, host and port; `target` is the path before the key
+    attempts: i32           // for one operation, the first one included
+    delayMs: i64            // the most to wait after the first attempt; it doubles with each one, up to 5 s
+    random: Xoshiro256
+    now: fn() -> i64        // seconds since 1970
+
+    /// `endpoint` is the address of the service, such as `https://s3.eu-central-1.amazonaws.com`. The bucket goes in front of the host,
+    /// or with `pathStyle` behind it. Panics when `endpoint` is not a URL.
+    fn init(self, ctx: *FiberContext, endpoint: *String, region: String, bucket: *String, keys: Credentials, pathStyle: bool) {
+        local url = parseUrl(endpoint)
+        if url.isErr() { panic("xl-s3: the endpoint is not an http:// or https:// URL") }
+        self.ctx = ctx
+        self.client = Client(ctx)
+        self.client.maxBody = 268435456
+        self.client.userAgent = String("xl-s3")
+        self.keys = keys
+        self.region = region
+        self.base = url.unwrap()
+        self.base.target = pathStyle ? format("/{}/", bucket) : String("/")
+        if !pathStyle { self.base.host = format("{}.{}", bucket, &self.base.host) }
+        self.attempts = 5
+        self.delayMs = 100
+        self.random = Xoshiro256()
+        self.now = sysClockSeconds
+    }
+
+    /// Writes an object, over an old one with the same key. Its etag.
+    fn put(self, key: *String, body: *String) -> Result<String, S3Error> {
+        local reply = self.call("PUT", key, "", &Headers(), body)?
+        return Result.Ok(reply.response.header("ETag"))
+    }
+
+    /// Writes an object only if none has the key, else `Precondition`: of several that try, one succeeds. Its etag.
+    ///
+    /// When the answer to an attempt was lost, the next one can be refused because of the first. The content then decides: if it is
+    /// `body`, the write was this one. Writers that must be told apart put something of their own into the content.
+    fn putIfAbsent(self, key: *String, body: *String) -> Result<String, S3Error> {
+        return self.putIf(key, body, "If-None-Match", "*")
+    }
+
+    /// Writes an object only if the present one has the etag `etag`, else `Precondition`. See `putIfAbsent`.
+    fn putIfMatch(self, key: *String, body: *String, etag: *String) -> Result<String, S3Error> {
+        return self.putIf(key, body, "If-Match", etag.asStr())
+    }
+
+    fn putIf(self, key: *String, body: *String, field: str, value: str) -> Result<String, S3Error> {
+        local headers = Headers()
+        headers.add(field, value)
+        local reply = self.exchange("PUT", key, "", &headers, body)?
+        if reply.unclear && reply.response.status == 412 {
+            local present = self.call("GET", key, "", &Headers(), &String())?
+            if present.response.body.equals(body) { return Result.Ok(present.response.header("ETag")) }
+            return Result.Err(S3Error.Precondition)
+        }
+        if !reply.response.ok() { return Result.Err(failureOf(&reply.response)) }
+        return Result.Ok(reply.response.header("ETag"))
+    }
+
+    /// The content of an object.
+    fn get(self, key: *String) -> Result<String, S3Error> {
+        local reply = self.call("GET", key, "", &Headers(), &String())?
+        return Result.Ok(reply.response.body.clone())
+    }
+
+    /// Up to `n` bytes from `offset` on; fewer, down to none, where the object ends.
+    fn getRange(self, key: *String, offset: u64, n: usize) -> Result<String, S3Error> {
+        if n == 0 { return Result.Ok(String()) }
+        local headers = Headers()
+        headers.add("Range", &format("bytes={}-{}", offset, offset + n as u64 - 1))
+        local reply = self.exchange("GET", key, "", &headers, &String())?
+        local r = &reply.response
+        if r.status == 416 { return Result.Ok(String()) }
+        if !r.ok() { return Result.Err(failureOf(r)) }
+        // A server may answer with the whole object (RFC 9110 section 14.2).
+        if r.status == 206 { return Result.Ok(r.body.clone()) }
+        if offset >= r.body.length() as u64 { return Result.Ok(String()) }
+        local left = r.body.length() - offset as usize
+        return Result.Ok(r.body.slice(offset as usize, left < n ? left : n))
+    }
+
+    /// Size and etag of an object.
+    fn head(self, key: *String) -> Result<ObjectInfo, S3Error> {
+        local reply = self.call("HEAD", key, "", &Headers(), &String())?
+        local size = decimal(&reply.response.header("Content-Length"))
+        if size < 0 { return Result.Err(S3Error.Protocol) }
+        return Result.Ok(ObjectInfo(key.clone(), size as u64, reply.response.header("ETag")))
+    }
+
+    /// Removes an object. One that does not exist is no failure.
+    fn delete(self, key: *String) -> Result<bool, S3Error> {
+        local reply = self.exchange("DELETE", key, "", &Headers(), &String())?
+        if reply.response.ok() { return Result.Ok(true) }
+        local e = failureOf(&reply.response)
+        switch e {
+            case S3Error.NotFound { return Result.Ok(true) }
+            default { return Result.Err(e) }
+        }
+    }
+
+    /// Up to `limit` objects, at most 1000, whose keys start with `prefix` and come behind `after` ("" for the start).
+    fn listPage(self, prefix: *String, after: *String, limit: i32) -> Result<Page, S3Error> {
+        local query = format("list-type=2&max-keys={}&prefix={}", limit, &pctEncode(prefix.asStr()))
+        if after.length() > 0 { query.append(&format("&start-after={}", &pctEncode(after.asStr()))) }
+        local reply = self.call("GET", &String(), query.asStr(), &Headers(), &String())?
+        return parsePage(&reply.response.body)
+    }
+
+    /// All objects whose keys start with `prefix`.
+    fn list(self, prefix: *String) -> Result<Vec<ObjectInfo>, S3Error> {
+        local all = Vec<ObjectInfo>()
+        local after = String()
+        while true {
+            local page = self.listPage(prefix, &after, 1000)?
+            local more = page.more
+            if more && page.objects.length() == 0 { return Result.Err(S3Error.Protocol) }
+            for o in page.objects { all.push(ObjectInfo(o.key.clone(), o.size, o.etag.clone())) }
+            if !more { return Result.Ok(all) }
+            after = all.get(all.length() - 1).key.clone()
+        }
+    }
+
+    /// `exchange` for operations where every status but 2xx is a failure.
+    fn call(self, method: str, key: *String, query: str, headers: *Headers, body: *String) -> Result<Reply, S3Error> {
+        local reply = self.exchange(method, key, query, headers, body)?
+        if !reply.response.ok() { return Result.Err(failureOf(&reply.response)) }
+        return Result.Ok(reply)
+    }
+
+    /// Sends a signed request until it has an answer that a new attempt would not change. `query` holds encoded pairs in the order of
+    /// their names.
+    fn exchange(self, method: str, key: *String, query: str, headers: *Headers, body: *String) -> Result<Reply, S3Error> {
+        local path = self.base.target.clone()
+        path.append(&encodeKey(key))
+        local url = self.base.origin()
+        url.append(&path)
+        if query.len > 0 { url.append(&format("?{}", query)) }
+        local req = Request(method, &url)
+        for h in headers.items { req.headers.add(h.name.asStr(), &h.value) }
+        req.body = body.clone()
+
+        local unclear = false
+        local attempt = 1
+        while true {
+            // Signed for each attempt: a signature is only good for some minutes.
+            req.headers.remove("Authorization")
+            sign(&req.headers, method, &self.base.authority(), &path, &String(query), body, &self.keys, &self.region, self.now())
+            local r = self.client.send(&req)
+            local last = attempt >= self.attempts
+            if r.isErr() {
+                local cause = r.unwrapErr()
+                if last || !isPassing(cause) { return Result.Err(S3Error.Unreachable(cause)) }
+                if cause != FetchError.Connect && cause != FetchError.Dns { unclear = true }
+            } else {
+                local response = r.unwrap()
+                if last || !isBusy(&response) { return Result.Ok(Reply(response, unclear)) }
+                if response.status >= 500 { unclear = true }
+            }
+            if !self.ctx.sleepFor(self.delay(attempt)) { return Result.Err(S3Error.Unreachable(FetchError.Cancelled)) }
+            attempt++
+        }
+    }
+
+    /// How long to wait after attempt `n`: a random time under a limit that doubles, so that many clients do not come back at once.
+    fn delay(self, n: i32) -> i64 {
+        local limit = self.delayMs
+        for i in 1..n { if limit < MAX_DELAY_MS { limit *= 2 } }
+        return self.random.between(limit / 2, limit < MAX_DELAY_MS ? limit : MAX_DELAY_MS)
+    }
+}
+
+/// Whether a request that failed so may succeed a moment later.
+fn isPassing(e: FetchError) -> bool {
+    switch e {
+        case FetchError.Dns, FetchError.Connect, FetchError.TimedOut, FetchError.Io { return true }
+        case FetchError.Url, FetchError.Request, FetchError.Tls, FetchError.Cancelled, FetchError.Protocol, FetchError.TooLarge {
+            return false
+        }
+    }
+}
+
+/// Whether the server asks to come back later.
+fn isBusy(r: *Response) -> bool {
+    switch r.status {
+        case 408, 429, 500, 502, 503, 504 { return true }
+        case 409 {
+            local code = textOf(&r.body, "Code")
+            return code.equals("ConditionalRequestConflict") || code.equals("OperationAborted")
+        }
+        default { return false }
+    }
+}
+
+/// The failure that a response without a 2xx status stands for. The answer to a HEAD has no code in it.
+export fn failureOf(r: *Response) -> S3Error {
+    local code = textOf(&r.body, "Code")
+    if r.status == 404 && (code.length() == 0 || code.equals("NoSuchKey")) { return S3Error.NotFound }
+    if r.status == 412 { return S3Error.Precondition }
+    if r.status == 401 || r.status == 403 { return S3Error.Denied(code) }
+    return S3Error.Refused(format("{} {}", r.status, &code))
+}
+
+/// A ListBucketResult.
+fn parsePage(xml: *String) -> Result<Page, S3Error> {
+    if !xml.contains("<ListBucketResult") { return Result.Err(S3Error.Protocol) }
+    local page = Page()
+    local at: usize = 0
+    while true {
+        local found = element(xml, "Contents", at)
+        if found.isNone() { break }
+        local (entry, next) = found.unwrap()
+        local size = decimal(&textOf(&entry, "Size"))
+        local key = textOf(&entry, "Key")
+        if size < 0 || key.length() == 0 { return Result.Err(S3Error.Protocol) }
+        page.objects.push(ObjectInfo(key, size as u64, textOf(&entry, "ETag")))
+        at = next
+    }
+    page.more = textOf(xml, "IsTruncated").equals("true")
+    return Result.Ok(page)
+}
+
+@test fn aPageHoldsItsObjects() {
+    local xml = String("<ListBucketResult xmlns=\"x\"><IsTruncated>true</IsTruncated><Contents><Key>a&amp;b</Key><ETag>&quot;e1&quot;</ETag><Size>3</Size></Contents><Contents><Key>c</Key><ETag>e2</ETag><Size>0</Size></Contents></ListBucketResult>")
+    local page = parsePage(&xml).unwrap()
+    assert!(page.more && page.objects.length() == 2)
+    assert!(page.objects.get(0).key.equals("a&b") && page.objects.get(0).etag.equals("\"e1\"") && page.objects.get(0).size == 3)
+    assert!(!parsePage(&String("<ListBucketResult></ListBucketResult>")).unwrap().more)
+    assert!(parsePage(&String("<html>")).isErr())
+}

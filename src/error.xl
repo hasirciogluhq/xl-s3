@@ -1,0 +1,29 @@
+// Why an operation on a bucket failed, after all its attempts.
+from "std" import String, format
+from "github.com/hasirciogluhq/xl-fetch/error" import FetchError, describe as describeFetch
+
+export enum S3Error {
+    /// No object with this key.
+    NotFound
+    /// The condition of the write does not hold: the object exists already, or is not the expected one.
+    Precondition
+    /// The keys or their rights do not allow it; with the code of the server, such as `SignatureDoesNotMatch`.
+    Denied(String)
+    /// No complete response came.
+    Unreachable(FetchError)
+    /// Any other answer: the HTTP status and the code of the server, such as `404 NoSuchBucket`.
+    Refused(String)
+    /// The answer is not what S3 sends.
+    Protocol
+}
+
+export fn describe(e: *S3Error) -> String {
+    switch *e {
+        case S3Error.NotFound { return String("no such object") }
+        case S3Error.Precondition { return String("the object exists or was changed") }
+        case S3Error.Denied(code) { return format("access denied: {}", &code) }
+        case S3Error.Unreachable(cause) { return format("no answer: {}", &describeFetch(cause)) }
+        case S3Error.Refused(code) { return format("refused: {}", &code) }
+        case S3Error.Protocol { return String("the answer is not valid") }
+    }
+}

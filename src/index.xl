@@ -1,0 +1,5 @@
+// xl-s3: an S3 client for the fibers of xl-fiber.
+export { S3Error, describe } from "error"
+export { Credentials } from "sign"
+export { Bucket, ObjectInfo, Page } from "bucket"
+export { Upload, startUpload } from "upload"

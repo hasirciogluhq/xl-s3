@@ -1,0 +1,68 @@
+// An object that is written in parts (multipart upload), for content that is too large for one request or not all there yet.
+from "std" import String, Vec, Result, Headers, format
+from "std/auth/oauth" import pctEncode
+from "error" import S3Error
+from "bucket" import Bucket, failureOf
+from "xml" import textOf
+
+/// An upload that was started. Every part but the last needs at least 5 MiB. The object appears with `finish`; without `finish` or
+/// `abort` the parts stay in the bucket and cost money, so give the bucket a rule that removes unfinished uploads.
+export class Upload {
+    bucket: *Bucket
+    key: String
+    id: String
+    etags: Vec<String>
+    size: u64
+
+    fn init(self, bucket: *Bucket, key: String, id: String) {
+        self.bucket = bucket
+        self.key = key
+        self.id = id
+        self.size = 0
+    }
+
+    /// Sends the next part.
+    fn add(self, part: *String) -> Result<bool, S3Error> {
+        local query = format("partNumber={}&uploadId={}", self.etags.length() + 1, &pctEncode(self.id.asStr()))
+        local reply = self.bucket.call("PUT", &self.key, query.asStr(), &Headers(), part)?
+        self.etags.push(reply.response.header("ETag"))
+        self.size += part.length() as u64
+        return Result.Ok(true)
+    }
+
+    /// Puts the parts together. The etag of the object.
+    fn finish(self) -> Result<String, S3Error> {
+        local body = String("<CompleteMultipartUpload>")
+        for etag, i in self.etags {
+            body.append(&format("<Part><PartNumber>{}</PartNumber><ETag>{}</ETag></Part>", i + 1, etag))
+        }
+        body.append("</CompleteMultipartUpload>")
+        local reply = self.bucket.exchange("POST", &self.key, self.query().asStr(), &Headers(), &body)?
+        local r = &reply.response
+        // The upload is gone after a finish whose answer was lost. Then the object is there.
+        if reply.unclear && r.status == 404 {
+            local present = self.bucket.head(&self.key)?
+            local parts = format("-{}\"", self.etags.length())
+            if present.size == self.size && present.etag.endsWith(parts.asStr()) { return Result.Ok(present.etag.clone()) }
+        }
+        // S3 can start a 200 before it knows the outcome, and put a failure into the body.
+        if !r.ok() || !r.body.contains("<CompleteMultipartUploadResult") { return Result.Err(failureOf(r)) }
+        return Result.Ok(textOf(&r.body, "ETag"))
+    }
+
+    /// Drops the parts.
+    fn abort(self) -> Result<bool, S3Error> {
+        self.bucket.call("DELETE", &self.key, self.query().asStr(), &Headers(), &String())?
+        return Result.Ok(true)
+    }
+
+    fn query(self) -> String { return format("uploadId={}", &pctEncode(self.id.asStr())) }
+}
+
+/// Starts an upload to `key`. The bucket must outlive it.
+export fn startUpload(bucket: *Bucket, key: *String) -> Result<Upload, S3Error> {
+    local reply = bucket.call("POST", key, "uploads=", &Headers(), &String())?
+    local id = textOf(&reply.response.body, "UploadId")
+    if id.length() == 0 { return Result.Err(S3Error.Protocol) }
+    return Result.Ok(Upload(bucket, key.clone(), id))
+}

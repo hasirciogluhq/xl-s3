@@ -1,0 +1,99 @@
+// The little XML that S3 answers with: flat elements without attributes that matter, found by name.
+from "std" import String, Option, decimal, assert
+from "std/str/chars" import hexValue
+from "std/str/search" import findFrom
+
+/// The text between `<tag>` and `</tag>` from `at` on, with its entities resolved, and the position behind it.
+export fn element(xml: *String, tag: str, at: usize) -> Option<(String, usize)> {
+    local open = String("<")
+    open.append(tag)
+    open.append(">")
+    local close = String("</")
+    close.append(tag)
+    close.append(">")
+    local start = findFrom(xml.asStr(), open.asStr(), at)
+    if start < 0 { return Option.None }
+    local from_ = start as usize + open.length()
+    local end = findFrom(xml.asStr(), close.asStr(), from_)
+    if end < 0 { return Option.None }
+    return Option.Some((xml.slice(from_, end as usize - from_), end as usize + close.length()))
+}
+
+/// The resolved text of the first element `tag`; empty when there is none.
+export fn textOf(xml: *String, tag: str) -> String {
+    local found = element(xml, tag, 0)
+    if found.isNone() { return String() }
+    return unescape(&found.unwrap().0)
+}
+
+/// Resolves the five named entities and the numeric ones; anything else stays as it is.
+export fn unescape(text: *String) -> String {
+    local out = String()
+    local i: usize = 0
+    while i < text.length() {
+        if text.at(i) == b'&' {
+            local end = findFrom(text.asStr(), ";", i)
+            if end > 0 && end as usize - i <= 10 && resolve(&text.slice(i + 1, end as usize - i - 1), &out) {
+                i = end as usize + 1
+                continue
+            }
+        }
+        out.push(text.at(i))
+        i++
+    }
+    return out
+}
+
+fn resolve(name: *String, out: *String) -> bool {
+    if name.equals("amp") { out.push(b'&') }
+    else if name.equals("lt") { out.push(b'<') }
+    else if name.equals("gt") { out.push(b'>') }
+    else if name.equals("quot") { out.push(b'"') }
+    else if name.equals("apos") { out.push(b'\'') }
+    else if name.startsWith("#") {
+        local code = codePoint(name)
+        if code <= 0 || code > 0x10FFFF { return false }
+        pushUtf8(out, code as u32)
+    } else { return false }
+    return true
+}
+
+fn codePoint(name: *String) -> i64 {
+    if !name.startsWith("#x") { return decimal(&name.slice(1, name.length() - 1)) }
+    local value: i64 = 0
+    for b in name.asStr()[2..name.length()] {
+        local digit = hexValue(b)
+        if digit < 0 { return -1 }
+        value = value * 16 + digit as i64
+    }
+    return value
+}
+
+fn pushUtf8(out: *String, c: u32) {
+    if c < 0x80 {
+        out.push(c as u8)
+        return
+    }
+    local extra: u32 = c < 0x800 ? 1 : c < 0x10000 ? 2 : 3
+    local lead: u32 = extra == 1 ? 0xC0 : extra == 2 ? 0xE0 : 0xF0
+    out.push((lead | (c >> (6 * extra))) as u8)
+    while extra > 0 {
+        extra--
+        out.push((0x80 | ((c >> (6 * extra)) & 0x3F)) as u8)
+    }
+}
+
+@test fn entitiesAreResolvedOnce() {
+    assert!(unescape(&String("a&amp;lt;b &lt;&gt;&quot;&apos;")).equals("a&lt;b <>\"'"))
+    assert!(unescape(&String("&#x26;&#38;&#xFC;&#8364;&#x1F600;")).equals("&&ü€😀"))
+    assert!(unescape(&String("a & b &none; &")).equals("a & b &none; &"))
+}
+
+@test fn elementsAreFoundInOrder() {
+    local xml = String("<L><Key>a</Key><Key>b&amp;c</Key><Open></L>")
+    local first = element(&xml, "Key", 0).unwrap()
+    assert!(first.0.equals("a"))
+    assert!(element(&xml, "Key", first.1).unwrap().0.equals("b&amp;c"))
+    assert!(element(&xml, "Open", 0).isNone())
+    assert!(textOf(&xml, "None").length() == 0)
+}

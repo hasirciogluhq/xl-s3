@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.2.0](https://github.com/hasirciogluhq/xl-s3/compare/v0.1.0...v0.2.0) (2026-12-26)
+
+
+### ⚠ BREAKING CHANGES
+
+* a bucket is opened with Bucket.open and an S3Config; xl-fetch and std's HTTP types are gone, so Bucket.client is gone and S3Error has new variants.
+
+### Features
+
+* build the client on xl-fiber and xl-http alone ([15f7992](https://github.com/hasirciogluhq/xl-s3/commit/15f7992060a1a3be9d2f9e51b208231dbf874356))
+
+
+### Bug Fixes
+
+* use xl-http v0.4.0 and send a content type in the presigned PUT test ([98e65e5](https://github.com/hasirciogluhq/xl-s3/commit/98e65e5ab02e3780cbeb3e9f45cc6eb50afd4c9f))
+
 ## 0.1.0 (2026-12-26)
 
 

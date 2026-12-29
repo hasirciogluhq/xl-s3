@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.2](https://github.com/hasirciogluhq/xl-s3/compare/v0.2.1...v0.2.2) (2026-12-29)
+
+
+### Bug Fixes
+
+* **ci:** publish release tags to the package index ([5b82e1d](https://github.com/hasirciogluhq/xl-s3/commit/5b82e1d5207ccdcd7c3cc950f1700d432d561360))
+
 ## [0.2.1](https://github.com/hasirciogluhq/xl-s3/compare/v0.2.0...v0.2.1) (2026-12-29)
 
 

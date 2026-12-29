@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.1](https://github.com/hasirciogluhq/xl-s3/compare/v0.2.0...v0.2.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* use xl-fiber v0.8.1 and xl-http v0.6.1 ([#4](https://github.com/hasirciogluhq/xl-s3/issues/4)) ([239c83a](https://github.com/hasirciogluhq/xl-s3/commit/239c83aee29fb178676aef8fc2fc4aa49333c557))
+
 ## [0.2.0](https://github.com/hasirciogluhq/xl-s3/compare/v0.1.0...v0.2.0) (2026-12-26)
 
 

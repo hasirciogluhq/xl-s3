@@ -1,5 +1,5 @@
 [package]
-name = "xl-s3"
+name = "github.com/hasirciogluhq/xl-s3"
 description = "An S3 client for xl-fiber with streaming, conditional writes, retries, multipart uploads and presigned URLs"
 root = "src"
 

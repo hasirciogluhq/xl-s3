@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.3](https://github.com/hasirciogluhq/xl-s3/compare/v0.2.2...v0.2.3) (2026-12-29)
+
+
+### Bug Fixes
+
+* name the package by its address ([8030b6d](https://github.com/hasirciogluhq/xl-s3/commit/8030b6d9eacf062e5cf27b61c93cd3784132b345))
+
 ## [0.2.2](https://github.com/hasirciogluhq/xl-s3/compare/v0.2.1...v0.2.2) (2026-12-29)
 
 
